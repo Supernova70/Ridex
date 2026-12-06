@@ -1,0 +1,250 @@
+/**
+ * Pure Google Maps notification decoder.
+ *
+ * This module is the parsing seam for the bridge. Callers provide untrusted
+ * notification fields and receive either a validated maneuver or a reason why
+ * the notification was ignored. No BLE, React, native-module, or store logic
+ * belongs here.
+ */
+
+import type { DirectionChar } from '@/ble/types';
+import { lookupIconHash } from './icon-hashes.ts';
+import { iconRecognizer } from './icon-recognizer.ts';
+import { normalizeDigits, readDistanceM, readClockEta } from './localized-values.ts';
+
+const MAX_FIELD_CHARS = 512;
+const MAX_COMBINED_CHARS = 2048;
+
+export type ManeuverSource = 'icon' | 'text';
+export type ParseFailureReason = 'empty' | 'unrecognized' | 'unknown-icon' | 'ambiguous-icon' | 'unsupported-icon' | 'missing-distance' | 'native-contract-mismatch' | 'icon-extraction-failed' | 'rerouting';
+
+export interface ParsedManeuver {
+  /** Source observation time, supplied by the native adapter for freshness. */
+  observedAtMs?: number;
+  dir: DirectionChar;
+  isUturn: boolean;
+  /** Sanitized instruction text. Never contains more than 2,048 characters. */
+  instruction: string;
+  distanceM: number;
+  etaAtMs?: number;
+  source: ManeuverSource;
+  /** Confidence is intentionally coarse; it is for diagnostics, not UI maths. */
+  confidence: 'high' | 'medium';
+}
+
+export type NotificationParseResult =
+  | { ok: true; maneuver: ParsedManeuver }
+  | { ok: false; reason: ParseFailureReason };
+
+export interface RawGoogleMapsNotification {
+  payloadVersion?: number;
+  titleSource?: string;
+  title?: string;
+  text?: string;
+  subText?: string;
+  bigText?: string;
+  summaryText?: string;
+  /** Native-computed silhouette fingerprint of the notification turn icon. */
+  iconHash?: string;
+  /** Native 48x48 foreground silhouette: 576 hex characters. */
+  iconMask?: string;
+  iconMasks?: readonly string[];
+  iconPresent?: boolean;
+  locale?: string;
+  /** App-private path retained only for controlled development captures. */
+  largeIconPath?: string;
+}
+
+interface DirectionRule {
+  pattern: RegExp;
+  dir: DirectionChar;
+  uturn: boolean;
+}
+
+/** Rules are ordered from most specific to least specific. */
+const DIRECTION_RULES: readonly DirectionRule[] = [
+  { pattern: /^(?:(?:you(?:'|’)ve|you have) arrived\b|destination reached\b|reached your destination\b|आप अपने गंतव्य पर पहुँच गए|તમે તમારા ગંતવ્ય પર પહોંચી ગયા)/i, dir: 'B', uturn: false },
+  { pattern: /^(?:(?:make a )?u[\s.-]?turn\b|यू[\s-]?टर्न|યુ[\s-]?ટર્ન)/i, dir: 'U', uturn: true },
+  { pattern: /^(?:(?:turn )?(?:sharp(?:ly)?|hard)[\s-]?left\b|तेज़ बाएँ|તીક્ષ્ણ ડાબે)/i, dir: 'p', uturn: false },
+  { pattern: /^(?:(?:turn )?(?:sharp(?:ly)?|hard)[\s-]?right\b|तेज़ दाएँ|તીક્ષ્ણ જમણે)/i, dir: 'p', uturn: false },
+  { pattern: /^(?:(?:turn )?(?:slight(?:ly)?|bear|keep)[\s-]?(?:to the )?left\b|बाईं ओर रहें|ડાબી બાજુ રહો)/i, dir: 'v', uturn: false },
+  { pattern: /^(?:(?:turn )?(?:slight(?:ly)?|bear|keep)[\s-]?(?:to the )?right\b|दाईं ओर रहें|જમણી બાજુ રહો)/i, dir: 'V', uturn: false },
+  { pattern: /^(?:turn left\b|बाएँ मुड़|बाएं मुड़|ડાબે વળ)/i, dir: 'J', uturn: false },
+  { pattern: /^(?:turn right\b|दाएँ मुड़|दाएं मुड़|જમણે વળ)/i, dir: 'G', uturn: false },
+  { pattern: /^(?:continue straight\b|head\s+(?:north|south|east|west|northwest|northeast|southwest|southeast)\b|सीधे|आगे बढ़|સીધા|આગળ વધ)/i, dir: 'I', uturn: false },
+];
+
+function cleanField(value: string | undefined): string {
+  if (typeof value !== 'string') return '';
+  return value
+    .slice(0, MAX_FIELD_CHARS)
+    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_FIELD_CHARS);
+}
+
+function combineText(notification: RawGoogleMapsNotification): string {
+  return [
+    notification.title,
+    notification.text,
+    notification.subText,
+    notification.bigText,
+    notification.summaryText,
+  ]
+    .map(cleanField)
+    .filter(Boolean)
+    .join(' · ')
+    .slice(0, MAX_COMBINED_CHARS);
+}
+
+// Text fallback requires a leading instruction, never a road-name substring.
+function explicitDirection(field: string): DirectionRule | undefined {
+  return DIRECTION_RULES.find(rule => rule.pattern.test(field));
+}
+
+export function extractDistanceM(text: string, locale?: string): number {
+  return readDistanceM(text, locale) ?? 0;
+}
+
+export function extractEtaAtMs(text: string, nowMs = Date.now()): number | undefined {
+  text = normalizeDigits(text);
+  const twelveHour = text.match(/\b(1[0-2]|0?\d):([0-5]\d)\s*([ap])\.?m?\.?\b/i);
+  if (twelveHour) {
+    let hour = Number(twelveHour[1]) % 12;
+    if (twelveHour[3].toLowerCase() === 'p') hour += 12;
+    return timestampForNextClockTime(hour, Number(twelveHour[2]), nowMs);
+  }
+
+  // Hours 0–12 without AM/PM are intentionally ignored: they may be durations.
+  const twentyFourHour = text.match(/\b(1[3-9]|2[0-3]):([0-5]\d)\b/);
+  if (twentyFourHour) {
+    return timestampForNextClockTime(Number(twentyFourHour[1]), Number(twentyFourHour[2]), nowMs);
+  }
+
+  // Some Maps layouts show remaining duration but omit a clock ETA.
+  const hours = text.match(/\b(\d{1,2})\s*(?:h|hr|hrs|hour|hours|घंटे?|કલાક)\b/i);
+  const minutes = text.match(/\b(\d{1,3})\s*(?:min|mins|minute|minutes|मिनट|મિનિટ)\b/i);
+  if (hours || minutes) {
+    const durationMinutes = (hours ? Number(hours[1]) * 60 : 0) + (minutes ? Number(minutes[1]) : 0);
+    if (durationMinutes > 0 && durationMinutes <= 24 * 60) {
+      return nowMs + durationMinutes * 60_000;
+    }
+  }
+
+  return undefined;
+}
+
+function timestampForNextClockTime(hour: number, minute: number, nowMs: number): number {
+  const eta = new Date(nowMs);
+  eta.setHours(hour, minute, 0, 0);
+  if (eta.getTime() < nowMs - 60_000) eta.setDate(eta.getDate() + 1);
+  return eta.getTime();
+}
+
+export function decodeGoogleMapsNotification(
+  notification: RawGoogleMapsNotification,
+  nowMs = Date.now(),
+): NotificationParseResult {
+  if (notification.payloadVersion !== undefined && notification.payloadVersion !== 2) {
+    return {ok:false,reason:'native-contract-mismatch'};
+  }
+  // Status takes precedence even when Maps retains the previous icon/distance.
+  // This is an explicit English status fallback, not a claim of all-locale coverage.
+  if ([notification.title, notification.text].map(cleanField).some(field =>
+    /^(?:rerouting|recalculating(?: route)?|finding (?:the )?best route)(?:[.\u2026\s]*$)/i.test(field))) {
+    return {ok:false,reason:'rerouting'};
+  }
+  if (notification.payloadVersion === 2 && notification.iconPresent &&
+      (!Array.isArray(notification.iconMasks) || !notification.iconMasks.slice(0,2).some(mask => typeof mask === 'string' && /^[0-9a-f]{576}$/i.test(mask)))) {
+    return {ok:false,reason:'icon-extraction-failed'};
+  }
+  const instruction = combineText(notification);
+  // Do not borrow total-trip distance from expanded text or a road name.
+  const title = cleanField(notification.title);
+  const text = cleanField(notification.text);
+  const distanceField = /^(?:in\s+)?[\p{Decimal_Number}]/iu.test(title) && !/\b(?:remaining|total)\b/i.test(title)
+    ? title : /^(?:in\s+)?[\p{Decimal_Number}]/iu.test(text) && !/\b(?:remaining|total)\b/i.test(text)
+      ? text : '';
+  const distance = readDistanceM(distanceField, notification.locale);
+  const distanceM = distance ?? 0;
+  const etaText = [notification.subText, notification.summaryText].map(cleanField).join(' · ');
+  const etaAtMs = readClockEta(etaText, nowMs, notification.locale) ?? extractEtaAtMs(etaText, nowMs);
+  const iconHash = cleanField(notification.iconHash).toLowerCase();
+
+  if (iconHash) {
+    const dir = lookupIconHash(iconHash);
+    if (dir) {
+      if (distance === null && dir !== 'B') return { ok: false, reason: 'missing-distance' };
+      return {
+        ok: true,
+        maneuver: {
+          dir,
+          isUturn: dir === 'u' || dir === 'U',
+          instruction,
+          distanceM,
+          etaAtMs,
+          source: 'icon',
+          confidence: 'high',
+        },
+      };
+    }
+  }
+
+  if (notification.iconPresent || notification.iconMask || notification.iconMasks?.length) {
+    // Two segmentation candidates cover transparent glyphs and colored badges.
+    // Conflicting accepted directions are rejected instead of choosing one.
+    const masks = Array.isArray(notification.iconMasks) ? notification.iconMasks.slice(0, 2) : [notification.iconMask ?? ''];
+    const recognitions = masks.map(mask => iconRecognizer.classify(mask));
+    const matches = recognitions.filter(r => r.kind === 'matched');
+    if (matches.some(r => r.dir !== matches[0].dir)) return { ok: false, reason: 'ambiguous-icon' };
+    const recognition = matches[0] ?? recognitions[0] ?? {kind: 'invalid' as const, score: 0};
+    if (recognition.kind !== 'matched') {
+      const reason = recognition.kind === 'ambiguous' ? 'ambiguous-icon' : recognition.kind === 'unsupported' ? 'unsupported-icon' : 'unknown-icon';
+      // Compatibility escape hatch for an unfamiliar Maps glyph: only an
+      // explicit leading action, never street-name substrings or uncertainty.
+      if (reason === 'unknown-icon' && distance !== null && recognition.kind === 'unknown') {
+        for (const field of [notification.title, notification.text].map(cleanField)) {
+          if (!/^(?:turn (?:slightly |sharply )?(?:left|right)|keep (?:left|right)|(?:make a )?u[ -]?turn|continue straight)(?:$|[.,]|\s+(?:onto|on|at|towards?|to|for|in)\b)/i.test(field)) continue;
+          const rule = explicitDirection(field);
+          if (rule) return {ok:true,maneuver:{dir:rule.dir,isUturn:rule.uturn,instruction,distanceM,etaAtMs,source:'text',confidence:'medium'}};
+        }
+      }
+      return { ok: false, reason };
+    }
+    if (distance === null && recognition.dir !== 'B') return { ok: false, reason: 'missing-distance' };
+    return { ok: true, maneuver: {
+      dir: recognition.dir, isUturn: recognition.dir === 'U' || recognition.dir === 'u',
+      instruction, distanceM, etaAtMs, source: 'icon', confidence: 'high',
+    } };
+  }
+  if (!instruction) return { ok: false, reason: 'empty' };
+
+  const rules = [title, text].map(explicitDirection).filter((rule): rule is DirectionRule => Boolean(rule));
+  if (new Set(rules.map(rule => rule.dir)).size > 1) return {ok:false,reason:'unrecognized'};
+  for (const rule of rules) {
+    if (distance === null && rule.dir !== 'B') return { ok: false, reason: 'missing-distance' };
+    return {
+      ok: true,
+      maneuver: {
+        dir: rule.dir,
+        isUturn: rule.uturn,
+        instruction,
+        distanceM,
+        etaAtMs,
+        source: 'text',
+        confidence: 'medium',
+      },
+    };
+  }
+
+  return { ok: false, reason: 'unrecognized' };
+}
+
+/** Compatibility helper for code that only needs a maneuver or null. */
+export function parseGoogleMapsNotification(
+  notification: RawGoogleMapsNotification,
+): ParsedManeuver | null {
+  const result = decodeGoogleMapsNotification(notification);
+  return result.ok ? result.maneuver : null;
+}

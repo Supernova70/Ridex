@@ -1,0 +1,2 @@
+Google Material Design Icons, Copyright Google LLC. Apache License 2.0.
+RideX modifications: rendered to 48x48 alpha masks for navigation shape matching.

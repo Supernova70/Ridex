@@ -1,0 +1,17 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import ts from 'typescript';
+const module={exports:{}};
+new Function('exports',ts.transpileModule(readFileSync(new URL('../src/lib/route-thumbnail.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText)(module.exports);
+const {routeThumbnail}=module.exports;
+const p=(lat,lon,ts=0)=>({lat,lon,ts,speed:null});
+assert.equal(routeThumbnail([]),null);
+const horizontal=routeThumbnail([p(22,73),p(22,73.01,1000)]);
+assert.equal(horizontal.start[1],32);assert.equal(horizontal.end[1],32);
+const jitter=routeThumbnail([p(22,73),p(22.00001,73.00001,1000)]);
+assert.ok(Math.abs(jitter.end[0]-jitter.start[0])<1,'Do not magnify stationary noise');
+const gap=routeThumbnail([p(22,73),p(22.001,73,1000),p(22.002,73,40000)]);
+assert.equal((gap.path.match(/M/g)||[]).length,2);
+const long=routeThumbnail(Array.from({length:100000},(_,i)=>p(22+i/1000000,73,i*1000)));
+assert.ok((long.path.match(/[ML]/g)||[]).length<=257);
+console.log('Thumbnail proportions, stationary scale, gap breaks and bounded geometry passed');

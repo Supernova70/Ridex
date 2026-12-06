@@ -1,0 +1,906 @@
+diff --git a/android/build.gradle b/android/build.gradle
+--- a/android/build.gradle
++++ b/android/build.gradle
+@@ -1,43 +1,16 @@
+-apply plugin: 'com.android.library'
+-
++plugins {
++  id 'com.android.library'
++  id 'expo-module-gradle-plugin'
++}
+ group = 'expo.modules.androidnotificationlistenerservice'
+ version = '0.1.0'
+-
+-def expoModulesCorePlugin = new File(project(":expo-modules-core").projectDir.absolutePath, "ExpoModulesCorePlugin.gradle")
+-apply from: expoModulesCorePlugin
+-applyKotlinExpoModulesCorePlugin()
+-useCoreDependencies()
+-useExpoPublishing()
+-
+-// If you want to use the managed Android SDK versions from expo-modules-core, set this to true.
+-// The Android SDK versions will be bumped from time to time in SDK releases and may introduce breaking changes in your module code.
+-// Most of the time, you may like to manage the Android SDK versions yourself.
+-def useManagedAndroidSdkVersions = false
+-if (useManagedAndroidSdkVersions) {
+-  useDefaultAndroidSdkVersions()
+-} else {
+-  buildscript {
+-    // Simple helper that allows the root project to override versions declared by this library.
+-    ext.safeExtGet = { prop, fallback ->
+-      rootProject.ext.has(prop) ? rootProject.ext.get(prop) : fallback
+-    }
+-  }
+-  project.android {
+-    compileSdkVersion safeExtGet("compileSdkVersion", 34)
+-    defaultConfig {
+-      minSdkVersion safeExtGet("minSdkVersion", 21)
+-      targetSdkVersion safeExtGet("targetSdkVersion", 34)
+-    }
++android {
++  namespace 'expo.modules.androidnotificationlistenerservice'
++  sourceSets.main.assets.srcDir(new File(rootProject.projectDir, '../assets/navigation-licenses'))
++  defaultConfig {
++    versionCode 1
++    versionName '0.1.0'
+   }
+ }
+ 
+-android {
+-  namespace "expo.modules.androidnotificationlistenerservice"
+-  defaultConfig {
+-    versionCode 1
+-    versionName "0.1.0"
+-  }
+-  lintOptions {
+-    abortOnError false
+-  }
+-}
++dependencies { testImplementation 'junit:junit:4.13.2' }
+diff --git a/android/src/main/AndroidManifest.xml b/android/src/main/AndroidManifest.xml
+--- a/android/src/main/AndroidManifest.xml
++++ b/android/src/main/AndroidManifest.xml
+@@ -1,7 +1,11 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     package="expo.modules.androidnotificationlistenerservice">
++
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+     
++    <queries><package android:name="com.google.android.apps.maps" /></queries>
+     <application>
+         <service android:name=".ExpoNotificationListenerService"
+             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+@@ -10,5 +14,10 @@
+                 <action android:name="android.service.notification.NotificationListenerService" />
+             </intent-filter>
+         </service>
++        <service
++            android:name=".RideXBridgeForegroundService"
++            android:exported="false"
++            android:foregroundServiceType="connectedDevice"
++            android:stopWithTask="false" />
+     </application>
+ </manifest>
+diff --git a/android/src/main/java/expo/modules/androidnotificationlistenerservice/ExpoAndroidNotificationListenerService.kt b/android/src/main/java/expo/modules/androidnotificationlistenerservice/ExpoAndroidNotificationListenerService.kt
+--- a/android/src/main/java/expo/modules/androidnotificationlistenerservice/ExpoAndroidNotificationListenerService.kt
++++ b/android/src/main/java/expo/modules/androidnotificationlistenerservice/ExpoAndroidNotificationListenerService.kt
+@@ -6,21 +6,56 @@
+ import android.graphics.drawable.Drawable
+ import android.graphics.Bitmap
+ import android.graphics.Canvas
++import android.os.Build
++import android.content.pm.ApplicationInfo
+ import java.io.File
+ import java.io.FileOutputStream
+ 
+ class ExpoNotificationListenerService : NotificationListenerService() {
+-    private var lastNotificationKey: String? = null
+-    private var lastNotificationTime: Long = 0
++    companion object {
++        @Volatile var activeService: ExpoNotificationListenerService? = null
++    }
++    override fun onListenerConnected() {
++        super.onListenerConnected()
++        activeService = this
++        replayNavigation()
++    }
++    override fun onListenerDisconnected() {
++        activeService = null
++        super.onListenerDisconnected()
++        // Permission can remain granted while the system listener is disconnected.
++        if (ExpoAndroidNotificationListenerServiceModule.getInstance()?.isPackageAllowed("com.google.android.apps.maps") == true) {
++            try { requestRebind(android.content.ComponentName(this, ExpoNotificationListenerService::class.java)) }
++            catch (e: Exception) { android.util.Log.w("RideXBridge", "Listener rebind failed", e) }
++        }
++    }
++    override fun onDestroy() {
++        if (activeService === this) activeService = null
++        super.onDestroy()
++    }
++    fun replayNavigation() {
++        try {
++            activeNotifications?.filter { it.packageName == "com.google.android.apps.maps" && it.notification.category == Notification.CATEGORY_NAVIGATION }
++                ?.sortedBy { it.postTime }?.forEach { onNotificationPosted(it) }
++        } catch (e: Exception) {
++            android.util.Log.w("RideXBridge", "Active navigation replay failed", e)
++        }
++    }
++    private val capturedIcons = android.util.LruCache<String, String>(32)
+ 
+     override fun onNotificationPosted(sbn: StatusBarNotification) {
+         val moduleInstance = ExpoAndroidNotificationListenerServiceModule.getInstance() ?: return
+         
++        if (!moduleInstance.isPackageAllowed(sbn.packageName)) return
++        if (sbn.packageName == "com.google.android.apps.maps" &&
++            sbn.notification.category != Notification.CATEGORY_NAVIGATION) return
+         val packageManager = applicationContext.packageManager
++        var ownedTurnIcon: Bitmap? = null
+         try {
+             val applicationInfo = packageManager.getApplicationInfo(sbn.packageName, 0)
+             
+-            val iconPath = try {
++            // ── App launcher icon (same every notification, used for display) ──────
++            val iconPath = if (sbn.packageName == "com.google.android.apps.maps") null else try {
+                 val appIcon = applicationInfo.loadIcon(packageManager)
+                 if (appIcon != null) {
+                     saveAppIconToStorage(appIcon, sbn.packageName)
+@@ -36,36 +71,89 @@
+                 return
+             }
+ 
+-            // Delete duplicate notification
+-            val currentTime = System.currentTimeMillis()
+-            if (sbn.key == lastNotificationKey && currentTime - lastNotificationTime < 500) {
+-                return
+-            }
+-            
+-            lastNotificationKey = sbn.key
+-            lastNotificationTime = currentTime
+-
+             val notification = sbn.notification
+             val extras = notification.extras
+ 
++            // ── Notification turn-direction icon ─────────────────────────────────────
++            // Google Maps can put the coloured arrow in different bitmap extras depending
++            // on the Android API level and the notification style it uses:
++            //   EXTRA_LARGE_ICON     — standard large icon (Bitmap)
++            //   EXTRA_LARGE_ICON_BIG — BigPictureStyle large icon (Bitmap)
++            // We try all three and use the first non-null result.
++            // Debug captures are stored once per hash, with a bounded cache.
++            val turnIcon = try {
++                notification.getLargeIcon()?.loadDrawable(this)?.let { drawable ->
++                    val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
++                    ownedTurnIcon = bitmap
++                    drawable.setBounds(0, 0, 96, 96)
++                    drawable.draw(Canvas(bitmap))
++                    bitmap
++                } ?: extractFirstBitmap(extras)
++            } catch (e: Exception) { android.util.Log.w("RideXBridge", "Icon extraction failed", e); null }
++            val iconMasks = try {
++                turnIcon?.let { RideXIconMask.encodeCandidates(it) } ?: emptyList()
++            } catch (e: Exception) {
++                android.util.Log.w("RideXBridge", "Icon mask extraction failed", e)
++                emptyList()
++            }
++            val iconMask = iconMasks.firstOrNull() ?: ""
++            val isDebuggable = (applicationContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
++            val iconHash = if (iconMask.isNotEmpty()) {
++                java.security.MessageDigest.getInstance("SHA-256")
++                    .digest(iconMasks.joinToString(":").toByteArray(Charsets.US_ASCII))
++                    .joinToString("") { "%02x".format(it.toInt() and 255) }
++            } else ""
++            val largeIconPath = if (turnIcon != null && isDebuggable && iconHash.isNotEmpty()) {
++                capturedIcons.get(iconHash) ?: saveLargeIconToStorage(turnIcon, sbn.packageName, iconHash)?.also {
++                    capturedIcons.put(iconHash, it)
++                }
++            } else null
++
++            val titleField = RideXNotificationFields.title(notification, this)
+             val notificationData = mapOf(
++                "payloadVersion" to 2,
++                "titleSource" to titleField.source,
+                 "packageName" to sbn.packageName,
++                "category" to (sbn.notification.category ?: ""),
+                 "id" to sbn.id,
+-                "title" to (extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""),
+-                "text" to (extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""),
+-                "bigText" to (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() ?: ""),
+-                "subText" to (extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString() ?: ""),
+-                "summaryText" to (extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString() ?: ""),
++                "title" to titleField.text,
++                "text" to RideXNotificationFields.clean(extras.getCharSequence(Notification.EXTRA_TEXT)),
++                "bigText" to RideXNotificationFields.clean(extras.getCharSequence(Notification.EXTRA_BIG_TEXT)),
++                "subText" to RideXNotificationFields.clean(extras.getCharSequence(Notification.EXTRA_SUB_TEXT)),
++                "summaryText" to RideXNotificationFields.clean(extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)),
+                 "postTime" to sbn.postTime,
+                 "key" to sbn.key,
+                 "appName" to (packageManager.getApplicationLabel(applicationInfo)?.toString() ?: ""),
+-                "appIconPath" to (iconPath ?: "")
++                "appIconPath" to (iconPath ?: ""),
++                "largeIconPath" to (largeIconPath ?: ""),
++                "iconHash" to iconHash,
++                "iconMask" to iconMask,
++                "iconMasks" to iconMasks,
++                "iconPresent" to (notification.getLargeIcon() != null || turnIcon != null),
++                "locale" to resources.configuration.locales[0].toLanguageTag()
+             )
+             
+             ExpoAndroidNotificationListenerServiceModule.getInstance()?.emitNotificationEvent(notificationData)
+         } catch (e: Exception) {
+-            e.printStackTrace()
+-        }
++            android.util.Log.e("RideXBridge", "Notification processing failed", e)
++        } finally {
++            ownedTurnIcon?.recycle()
++        }
++    }
++
++    override fun onNotificationRemoved(sbn: StatusBarNotification) {
++        if (sbn.notification.category != Notification.CATEGORY_NAVIGATION) return
++        val moduleInstance = ExpoAndroidNotificationListenerServiceModule.getInstance() ?: return
++        if (!moduleInstance.isPackageAllowed(sbn.packageName)) return
++        moduleInstance.emitNotificationRemoved(
++            mapOf(
++                "packageName" to sbn.packageName,
++                "category" to (sbn.notification.category ?: ""),
++                "id" to sbn.id,
++                "postTime" to sbn.postTime,
++                "key" to sbn.key,
++            )
++        )
+     }
+ 
+     private fun saveAppIconToStorage(drawable: Drawable?, packageName: String): String? {
+@@ -102,6 +190,30 @@
+         } catch (e: Exception) {
+             e.printStackTrace()
+             return null
++        }
++    }
++
++    /**
++     * Save the notification large icon (turn-direction arrow) to the nav_icons/ dir.
++     * Files are named by hash and the directory is bounded to 32 captures.
++     */
++    private fun saveLargeIconToStorage(bitmap: Bitmap, packageName: String, hash: String): String? {
++        return try {
++            val dir = File(applicationContext.filesDir, "nav_icons").apply {
++                if (!exists()) mkdirs()
++            }
++            val file = File(dir, "nav_icon_${packageName}_${hash}.png")
++            if (!file.exists()) {
++                FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
++            }
++            dir.listFiles()
++                ?.sortedByDescending { it.lastModified() }
++                ?.drop(32)
++                ?.forEach { it.delete() }
++            "file://${file.absolutePath}"
++        } catch (e: Exception) {
++            android.util.Log.w("RideXBridge", "Icon capture failed", e)
++            null
+         }
+     }
+ 
+@@ -114,4 +226,32 @@
+         val weekInMillis = 7 * 24 * 60 * 60 * 1000L
+         return System.currentTimeMillis() - iconFile.lastModified() > weekInMillis
+     }
+-}
+\ No newline at end of file
++
++    /**
++     * Try every bitmap extra that Google Maps might use for the turn-direction icon:
++     *   1. EXTRA_LARGE_ICON     — standard notification large icon
++     *   2. EXTRA_LARGE_ICON_BIG — BigPictureStyle version of the large icon
++     * Returns the first non-null, non-trivially-small bitmap found.
++     */
++    @Suppress("DEPRECATION")
++    private fun extractFirstBitmap(extras: android.os.Bundle): Bitmap? {
++        val keys = listOf(
++            Notification.EXTRA_LARGE_ICON,
++            Notification.EXTRA_LARGE_ICON_BIG,
++        )
++        for (key in keys) {
++            val bmp: Bitmap? = try {
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                    extras.getParcelable(key, Bitmap::class.java)
++                } else {
++                    extras.getParcelable<Bitmap>(key)
++                }
++            } catch (e: Exception) { android.util.Log.w("RideXBridge", "Bitmap extra unavailable", e); null }
++
++            // Skip trivially small bitmaps (< 16x16) — those are just dot indicators
++            if (bmp != null && bmp.width >= 16 && bmp.height >= 16) return bmp
++        }
++        return null
++    }
++
++}
+diff --git a/android/src/main/java/expo/modules/androidnotificationlistenerservice/ExpoAndroidNotificationListenerServiceModule.kt b/android/src/main/java/expo/modules/androidnotificationlistenerservice/ExpoAndroidNotificationListenerServiceModule.kt
+--- a/android/src/main/java/expo/modules/androidnotificationlistenerservice/ExpoAndroidNotificationListenerServiceModule.kt
++++ b/android/src/main/java/expo/modules/androidnotificationlistenerservice/ExpoAndroidNotificationListenerServiceModule.kt
+@@ -15,12 +15,13 @@
+     private val mainHandler = Handler(Looper.getMainLooper())
+     private val isReady = AtomicBoolean(false)
+     private val pendingNotifications = mutableListOf<Map<String, Any>>()
+-    private var allowedPackages: Set<String> = emptySet()
++    @Volatile private var allowedPackages: Set<String> = emptySet()
++    @Volatile private var bridgeEpoch = 0L
+     
+     override fun definition() = ModuleDefinition {
+         Name("ExpoAndroidNotificationListenerService")
+ 
+-        Events("onNotificationReceived")
++        Events("onNotificationReceived", "onNotificationRemoved")
+ 
+         OnCreate {
+             isReady.set(true)
+@@ -33,14 +34,18 @@
+         }
+ 
+         OnDestroy {
++            bridgeEpoch++
++            allowedPackages = emptySet()
+             isReady.set(false)
++            synchronized(pendingNotifications) { pendingNotifications.clear() }
++            if (moduleInstance === this@ExpoAndroidNotificationListenerServiceModule) moduleInstance = null
+         }
+ 
+         Function("isNotificationPermissionGranted") {
+             val context = appContext.reactContext ?: return@Function false
+             val packageName = context.packageName
+             val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
+-            flat?.contains(packageName) ?: false
++            flat?.split(':')?.any { android.content.ComponentName.unflattenFromString(it)?.packageName == packageName } ?: false
+         }
+ 
+         Function("openNotificationListenerSettings") {
+@@ -52,7 +57,41 @@
+         }
+ 
+         Function("setAllowedPackages") { packages: List<String> ->
++            bridgeEpoch++
++            synchronized(pendingNotifications) { pendingNotifications.clear() }
+             allowedPackages = packages.toSet()
++        }
++
++        Function("isListenerConnected") { ExpoNotificationListenerService.activeService != null }
++
++        Function("requestListenerRebind") {
++            val context = appContext.reactContext ?: return@Function Unit
++            if (isPackageAllowed("com.google.android.apps.maps")) {
++                NotificationListenerService.requestRebind(android.content.ComponentName(context, ExpoNotificationListenerService::class.java))
++            }
++            Unit
++        }
++
++        Function("startForegroundBridge") {
++            val context = appContext.reactContext
++                ?: throw IllegalStateException("React context is unavailable")
++            RideXBridgeForegroundService.start(context)
++        }
++
++        AsyncFunction("getGoogleMapsIconTemplates") {
++            val context = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
++            RideXMapsReferences.load(context)
++        }
++
++        Function("replayActiveNotifications") {
++            mainHandler.post { ExpoNotificationListenerService.activeService?.replayNavigation() }
++        }
++
++        Function("stopForegroundBridge") {
++            bridgeEpoch++
++            allowedPackages = emptySet()
++            synchronized(pendingNotifications) { pendingNotifications.clear() }
++            appContext.reactContext?.let { RideXBridgeForegroundService.stop(it) }
+         }
+     }
+ 
+@@ -69,12 +108,15 @@
+     }
+ 
+     fun emitNotificationEvent(notification: Map<String, Any>) {
++        val epoch = bridgeEpoch
+         mainHandler.post {
++            if (epoch != bridgeEpoch || !isPackageAllowed(notification["packageName"] as? String ?: "")) return@post
+             try {
+                 if (isReady.get()) {
+                     sendEvent("onNotificationReceived", notification)
+                 } else {
+                     synchronized(pendingNotifications) {
++                        pendingNotifications.clear()
+                         pendingNotifications.add(notification)
+                     }
+                 }
+@@ -84,8 +126,22 @@
+         }
+     }
+ 
++    fun emitNotificationRemoved(notification: Map<String, Any>) {
++        val epoch = bridgeEpoch
++        mainHandler.post {
++            if (epoch != bridgeEpoch || !isPackageAllowed(notification["packageName"] as? String ?: "")) return@post
++            try {
++                if (isReady.get()) {
++                    sendEvent("onNotificationRemoved", notification)
++                }
++            } catch (e: Exception) {
++                e.printStackTrace()
++            }
++        }
++    }
++
+     fun isPackageAllowed(packageName: String): Boolean {
+-        return allowedPackages.isEmpty() || allowedPackages.contains(packageName)
++        return allowedPackages.contains(packageName)
+     }
+ }
+ 
+diff --git a/build/ExpoAndroidNotificationListenerServiceModule.d.ts b/build/ExpoAndroidNotificationListenerServiceModule.d.ts
+--- a/build/ExpoAndroidNotificationListenerServiceModule.d.ts
++++ b/build/ExpoAndroidNotificationListenerServiceModule.d.ts
+@@ -1,5 +1,7 @@
+ import { EventEmitter } from "expo-modules-core";
+ export interface NotificationData {
++  payloadVersion: number;
++  titleSource: string;
+     packageName: string;
+     id: number;
+     title: string;
+@@ -11,15 +13,38 @@
+     key: string;
+     appName: string;
+     appIconPath: string;
++    /** Path to the notification large icon (turn-direction arrow on Google Maps).
++     *  Empty string if the notification had no large icon. */
++    largeIconPath: string;
++    /** Native SHA-256 fingerprint of the bounded foreground silhouette. */
++    iconHash: string;
++  iconMask: string;
++  iconMasks: string[];
++  iconPresent: boolean;
++  locale: string;
+ }
++export interface NotificationRemovedData {
++    packageName: string;
++    id: number;
++    postTime: number;
++    key: string;
++}
++
+ type EventsMap = {
+     onNotificationReceived: (event: NotificationData) => void;
++    onNotificationRemoved: (event: NotificationRemovedData) => void;
+ };
+ declare class ExpoAndroidNotificationListenerServiceModule extends EventEmitter<EventsMap> {
+     isNotificationPermissionGranted(): boolean;
+     openNotificationListenerSettings(): void;
+     setAllowedPackages(packages: string[]): void;
++    startForegroundBridge(): void;
++    stopForegroundBridge(): void;
++  replayActiveNotifications(): void;
++  isListenerConnected(): boolean;
++  requestListenerRebind(): void;
++  getGoogleMapsIconTemplates(): Promise<{name:string;mask:string}[]>;
+ }
+ declare const _default: ExpoAndroidNotificationListenerServiceModule;
+ export default _default;
+-//# sourceMappingURL=ExpoAndroidNotificationListenerServiceModule.d.ts.map
+\ No newline at end of file
++//# sourceMappingURL=ExpoAndroidNotificationListenerServiceModule.d.ts.map
+diff --git a/build/index.d.ts b/build/index.d.ts
+--- a/build/index.d.ts
++++ b/build/index.d.ts
+@@ -1,3 +1,3 @@
+ export { default } from "./ExpoAndroidNotificationListenerServiceModule";
+-export type { NotificationData } from "./ExpoAndroidNotificationListenerServiceModule";
++export type { NotificationData, NotificationRemovedData } from "./ExpoAndroidNotificationListenerServiceModule";
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/src/ExpoAndroidNotificationListenerServiceModule.ts b/src/ExpoAndroidNotificationListenerServiceModule.ts
+--- a/src/ExpoAndroidNotificationListenerServiceModule.ts
++++ b/src/ExpoAndroidNotificationListenerServiceModule.ts
+@@ -1,6 +1,8 @@
+ import { requireNativeModule, EventEmitter } from "expo-modules-core";
+ 
+ export interface NotificationData {
++  payloadVersion: number;
++  titleSource: string;
+   packageName: string;
+   id: number;
+   title: string;
+@@ -12,16 +14,36 @@
+   key: string;
+   appName: string;
+   appIconPath: string;
++  largeIconPath: string;
++  iconHash: string;
++  iconMask: string;
++  iconMasks: string[];
++  iconPresent: boolean;
++  locale: string;
++}
++
++export interface NotificationRemovedData {
++  packageName: string;
++  id: number;
++  postTime: number;
++  key: string;
+ }
+ 
+ type EventsMap = {
+   onNotificationReceived: (event: NotificationData) => void;
++  onNotificationRemoved: (event: NotificationRemovedData) => void;
+ };
+ 
+ declare class ExpoAndroidNotificationListenerServiceModule extends EventEmitter<EventsMap> {
+   isNotificationPermissionGranted(): boolean;
+   openNotificationListenerSettings(): void;
+   setAllowedPackages(packages: string[]): void;
++  startForegroundBridge(): void;
++  stopForegroundBridge(): void;
++  replayActiveNotifications(): void;
++  isListenerConnected(): boolean;
++  requestListenerRebind(): void;
++  getGoogleMapsIconTemplates(): Promise<{name:string;mask:string}[]>;
+ }
+ 
+ export default requireNativeModule<ExpoAndroidNotificationListenerServiceModule>(
+diff --git a/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXBridgeForegroundService.kt b/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXBridgeForegroundService.kt
+new file mode 100644
+--- /dev/null
++++ b/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXBridgeForegroundService.kt
+@@ -0,0 +1,95 @@
++package expo.modules.androidnotificationlistenerservice
++
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.content.pm.ServiceInfo
++import android.os.Build
++import android.os.IBinder
++
++class RideXBridgeForegroundService : Service() {
++    override fun onCreate() {
++        super.onCreate()
++        createChannel()
++    }
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        val notification = buildNotification()
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            startForeground(
++                NOTIFICATION_ID,
++                notification,
++                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
++            )
++        } else {
++            startForeground(NOTIFICATION_ID, notification)
++        }
++        return START_NOT_STICKY
++    }
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    private fun createChannel() {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
++        val manager = getSystemService(NotificationManager::class.java)
++        manager.createNotificationChannel(
++            NotificationChannel(
++                CHANNEL_ID,
++                "Active motorcycle navigation",
++                NotificationManager.IMPORTANCE_LOW,
++            ).apply {
++                description = "Keeps Google Maps turn updates connected to the motorcycle"
++                setShowBadge(false)
++            }
++        )
++    }
++
++    private fun buildNotification(): Notification {
++        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
++        val pendingIntent = launchIntent?.let {
++            PendingIntent.getActivity(
++                this,
++                0,
++                it,
++                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++            )
++        }
++        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            Notification.Builder(this, CHANNEL_ID)
++        } else {
++            @Suppress("DEPRECATION")
++            Notification.Builder(this)
++        }
++        return builder
++            .setSmallIcon(applicationInfo.icon)
++            .setContentTitle("RideX navigation active")
++            .setContentText("Sending Google Maps turns to your motorcycle")
++            .setCategory(Notification.CATEGORY_SERVICE)
++            .setOngoing(true)
++            .setOnlyAlertOnce(true)
++            .apply { if (pendingIntent != null) setContentIntent(pendingIntent) }
++            .build()
++    }
++
++    companion object {
++        private const val CHANNEL_ID = "ridex_navigation_bridge"
++        private const val NOTIFICATION_ID = 314
++
++        fun start(context: Context) {
++            val intent = Intent(context, RideXBridgeForegroundService::class.java)
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                context.startForegroundService(intent)
++            } else {
++                context.startService(intent)
++            }
++        }
++
++        fun stop(context: Context) {
++            context.stopService(Intent(context, RideXBridgeForegroundService::class.java))
++        }
++    }
++}
+diff --git a/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXIconMask.kt b/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXIconMask.kt
+new file mode 100644
+--- /dev/null
++++ b/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXIconMask.kt
+@@ -0,0 +1,56 @@
++package expo.modules.androidnotificationlistenerservice
++
++import android.graphics.Bitmap
++
++/** Bounded foreground extraction; neither bitmaps nor strings are retained. */
++internal object RideXIconMask {
++    fun encodeCandidates(bitmap: Bitmap): List<String> {
++        val scaled = Bitmap.createScaledBitmap(bitmap, 48, 48, true)
++        try {
++            val pixels = IntArray(48 * 48)
++            scaled.getPixels(pixels, 0, 48, 0, 0, 48, 48)
++            return encodePixels(pixels)
++        } finally {
++            if (scaled !== bitmap) scaled.recycle()
++        }
++    }
++
++    /** Pure seam also tested with transparent, opaque, and colored inputs. */
++    fun encodePixels(pixels: IntArray): List<String> {
++        require(pixels.size == 48 * 48)
++        val channels = Array(4) { IntArray(192) }
++        val shifts = intArrayOf(24, 16, 8, 0)
++        var index = 0
++        for (i in 0 until 48) {
++            for (position in intArrayOf(i, 47 * 48 + i, i * 48, i * 48 + 47)) {
++                for (c in 0 until 4) channels[c][index] = (pixels[position] ushr shifts[c]) and 255
++                index++
++            }
++        }
++        val background = IntArray(4) { c -> channels[c].sort(); channels[c][96] }
++        val histogram = IntArray(4096)
++        var dominant = 0
++        for (pixel in pixels) {
++            if ((pixel ushr 24) < 128) continue
++            val bucket = (((pixel ushr 20) and 15) shl 8) or (((pixel ushr 12) and 15) shl 4) or ((pixel ushr 4) and 15)
++            histogram[bucket]++
++            if (histogram[bucket] > histogram[dominant]) dominant = bucket
++        }
++        val badge = intArrayOf(255, ((dominant shr 8) and 15) * 16 + 8, ((dominant shr 4) and 15) * 16 + 8, (dominant and 15) * 16 + 8)
++        fun encode(bg: IntArray, useAlpha: Boolean): String {
++            val output = StringBuilder(576)
++            for (i in pixels.indices step 4) {
++                var nibble = 0
++                for (j in 0 until 4) {
++                    val pixel = pixels[i + j]
++                    val contrast = maxOf(kotlin.math.abs(((pixel ushr 16) and 255) - bg[1]), kotlin.math.abs(((pixel ushr 8) and 255) - bg[2]), kotlin.math.abs((pixel and 255) - bg[3]))
++                    val foreground = (pixel ushr 24) >= 128 && ((useAlpha && bg[0] < 128) || contrast >= 48)
++                    nibble = (nibble shl 1) or if (foreground) 1 else 0
++                }
++                output.append("0123456789abcdef"[nibble])
++            }
++            return output.toString()
++        }
++        return listOf(encode(background, true), encode(badge, false)).distinct()
++    }
++}
+diff --git a/android/src/test/java/expo/modules/androidnotificationlistenerservice/RideXIconMaskTest.kt b/android/src/test/java/expo/modules/androidnotificationlistenerservice/RideXIconMaskTest.kt
+new file mode 100644
+--- /dev/null
++++ b/android/src/test/java/expo/modules/androidnotificationlistenerservice/RideXIconMaskTest.kt
+@@ -0,0 +1,33 @@
++package expo.modules.androidnotificationlistenerservice
++import org.junit.Assert.*
++import org.junit.Test
++class RideXIconMaskTest {
++    private val mask = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000f00000000001f00000000003e00000000007c0000000000ffffff000001ffffff800003ffffffc00001ffffffc00000fc0003c000007e0003c000003f0003c000001f0003c000000f0003c00000060003c00000000003c00000000003c00000000003c00000000003c00000000003c00000000003c00000000003c00000000003c00000000003c00000000003c00000000003c00000000003c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
++    private fun image(foreground: Int, background: Int): IntArray = IntArray(2304) { position ->
++        val nibble = mask[position / 4].digitToInt(16)
++        if ((nibble and (8 shr (position % 4))) != 0) foreground else background
++    }
++    @Test fun transparentWhiteArrow() {
++        assertTrue(RideXIconMask.encodePixels(image(0xffffffff.toInt(), 0)).contains(mask))
++    }
++    @Test fun transparentBlackArrow() {
++        assertTrue(RideXIconMask.encodePixels(image(0xff000000.toInt(), 0)).contains(mask))
++    }
++    @Test fun whiteArrowOnBlack() {
++        assertTrue(RideXIconMask.encodePixels(image(0xffffffff.toInt(), 0xff000000.toInt())).contains(mask))
++    }
++    @Test fun blackArrowOnWhite() {
++        assertTrue(RideXIconMask.encodePixels(image(0xff000000.toInt(), 0xffffffff.toInt())).contains(mask))
++    }
++    @Test fun whiteArrowOnColoredBadge() {
++        assertTrue(RideXIconMask.encodePixels(image(0xffffffff.toInt(), 0xff008855.toInt())).contains(mask))
++    }
++    @Test fun blankImagesNeverCreateAnArrow() {
++        for (color in intArrayOf(0, 0xff000000.toInt(), 0xffffffff.toInt(), 0xff008855.toInt())) {
++            assertTrue(RideXIconMask.encodePixels(IntArray(2304) { color }).all { it == "0".repeat(576) })
++        }
++    }
++    @Test(expected = IllegalArgumentException::class) fun rejectsUnboundedInput() {
++        RideXIconMask.encodePixels(IntArray(2305))
++    }
++}
+diff --git a/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXNotificationFields.kt b/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXNotificationFields.kt
+new file mode 100644
+--- /dev/null
++++ b/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXNotificationFields.kt
+@@ -0,0 +1,63 @@
++package expo.modules.androidnotificationlistenerservice
++
++import android.app.Notification
++import android.content.Context
++import android.util.Log
++import android.view.View
++import android.view.ViewGroup
++import android.widget.TextView
++import android.widget.FrameLayout
++import java.util.ArrayDeque
++
++/** Android extraction only. No direction inference and no raw-text logging. */
++internal object RideXNotificationFields {
++    data class Title(val text: String, val source: String)
++    fun clean(value: CharSequence?): String = value?.take(512)?.toString()
++        ?.replace('\u00a0', ' ')?.replace('\u202f', ' ')
++        ?.replace(Regex("[\\p{Cc}\\u200e\\u200f\\u061c]"), " ")
++        ?.replace(Regex("\\s+"), " ")?.trim() ?: ""
++
++    fun chooseTitle(title: CharSequence?, bigTitle: CharSequence?, remote: () -> String?): Title {
++        clean(title).takeIf { it.isNotEmpty() }?.let { return Title(it, "extras") }
++        clean(bigTitle).takeIf { it.isNotEmpty() }?.let { return Title(it, "extras_title_big") }
++        val fallback = clean(remote())
++        return if (fallback.isNotEmpty()) Title(fallback, "remote_views") else Title("", "none")
++    }
++    fun title(notification: Notification, context: Context): Title = chooseTitle(
++        notification.extras.getCharSequence(Notification.EXTRA_TITLE),
++        notification.extras.getCharSequence(Notification.EXTRA_TITLE_BIG)
++    ) { remoteTitle(notification, context) }
++
++    private fun remoteTitle(notification: Notification, context: Context): String? {
++        // Maps sometimes puts the distance/title only in an expanded RemoteViews.
++        // No layout inflation or hierarchy walk in the normal extras path.
++        for (remote in listOfNotNull(notification.bigContentView, notification.contentView)) {
++            try {
++                val root = remote.apply(context, FrameLayout(context))
++                val queue = ArrayDeque<View>()
++                queue.add(root)
++                var visited = 0
++                while (queue.isNotEmpty() && visited++ < 256) {
++                    val view = queue.removeFirst()
++                    if (view is TextView && view.id != View.NO_ID) {
++                        val name = try { view.resources.getResourceEntryName(view.id) }
++                            catch (error: android.content.res.Resources.NotFoundException) {
++                                Log.w("RideXBridge", "RemoteViews resource name unavailable", error)
++                                ""
++                            }
++                        if (name == "nav_title") {
++                            val text = clean(view.text)
++                            if (text.isNotEmpty()) return text
++                        }
++                    }
++                    if (view is ViewGroup) {
++                        for (index in 0 until minOf(view.childCount, 256 - visited - queue.size)) queue.add(view.getChildAt(index))
++                    }
++                }
++            } catch (error: Exception) {
++                Log.w("RideXBridge", "RemoteViews title fallback failed", error)
++            }
++        }
++        return null
++    }
++}
+diff --git a/android/src/test/java/expo/modules/androidnotificationlistenerservice/RideXNotificationFieldsTest.kt b/android/src/test/java/expo/modules/androidnotificationlistenerservice/RideXNotificationFieldsTest.kt
+new file mode 100644
+--- /dev/null
++++ b/android/src/test/java/expo/modules/androidnotificationlistenerservice/RideXNotificationFieldsTest.kt
+@@ -0,0 +1,26 @@
++package expo.modules.androidnotificationlistenerservice
++import org.junit.Assert.*
++import org.junit.Test
++class RideXNotificationFieldsTest {
++    @Test fun extrasAvoidRemoteInflation() {
++        val value = RideXNotificationFields.chooseTitle("170 m", "200 m") { error("Must not inflate") }
++        assertEquals("extras", value.source)
++        assertEquals("170 m", value.text)
++    }
++    @Test fun blankPrimaryUsesBigTitle() {
++        assertEquals("extras_title_big", RideXNotificationFields.chooseTitle("  ", "200 m") { error("Must not inflate") }.source)
++    }
++    @Test fun remoteFallbackRunsOnce() {
++        var calls=0
++        val value=RideXNotificationFields.chooseTitle(null, null) { calls++; "300 m" }
++        assertEquals("remote_views",value.source)
++        assertEquals(1,calls)
++    }
++    @Test fun emptyFallbackHasExplicitSource() {
++        assertEquals("none",RideXNotificationFields.chooseTitle("", "") { null }.source)
++    }
++    @Test fun inputIsBoundedAndNormalized() {
++        assertTrue(RideXNotificationFields.clean("x".repeat(10000)).length<=512)
++        assertEquals("170 m",RideXNotificationFields.clean(" 170\u00a0m "))
++    }
++}
+diff --git a/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXMapsReferences.kt b/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXMapsReferences.kt
+new file mode 100644
+--- /dev/null
++++ b/android/src/main/java/expo/modules/androidnotificationlistenerservice/RideXMapsReferences.kt
+@@ -0,0 +1,52 @@
++package expo.modules.androidnotificationlistenerservice
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Color
++import android.util.Log
++
++/** Read reference glyphs from the installed Maps version; never downloads assets. */
++internal object RideXMapsReferences {
++    private const val MAPS = "com.google.android.apps.maps"
++    private var cachedVersion = -1L
++    private var cached: List<Map<String, String>> = emptyList()
++    private val names = listOf(
++        "maneuver_straight", "maneuver_turn_normal_left", "maneuver_turn_normal_right",
++        "maneuver_turn_sharp_left", "maneuver_turn_sharp_right", "maneuver_turn_slight_left", "maneuver_turn_slight_right",
++        "maneuver_u_turn_left", "maneuver_u_turn_right", "maneuver_keep_left", "maneuver_keep_right", "maneuver_fork_left", "maneuver_fork_right",
++        "maneuver_off_ramp_normal_left", "maneuver_off_ramp_normal_right", "maneuver_on_ramp_normal_left", "maneuver_on_ramp_normal_right",
++        "maneuver_merge", "maneuver_merge_left", "maneuver_merge_right", "maneuver_destination", "maneuver_depart",
++        "maneuver_roundabout_enter_ccw", "maneuver_roundabout_enter_cw",
++        "maneuver_roundabout_enter_and_exit_ccw", "maneuver_roundabout_enter_and_exit_cw"
++    )
++    @Synchronized fun load(context: Context): List<Map<String, String>> {
++        try {
++            val version = context.packageManager.getPackageInfo(MAPS, 0).lastUpdateTime
++            if (version == cachedVersion) return cached
++            val remote = context.createPackageContext(MAPS, 0)
++            val templates = mutableListOf<Map<String, String>>()
++            for (name in names) {
++                val id = remote.resources.getIdentifier(name, "drawable", MAPS)
++                if (id == 0) continue
++                var bitmap: Bitmap? = null
++                try {
++                    val drawable = remote.getDrawable(id)?.mutate() ?: continue
++                    drawable.setTint(Color.WHITE)
++                    bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
++                    drawable.setBounds(0, 0, 96, 96)
++                    drawable.draw(Canvas(bitmap))
++                    for (mask in RideXIconMask.encodeCandidates(bitmap)) templates.add(mapOf("name" to name, "mask" to mask))
++                } catch (error: Exception) {
++                    Log.w("RideXBridge", "Maps reference unavailable: $name", error)
++                } finally { bitmap?.recycle() }
++            }
++            cached = templates.toList()
++            cachedVersion = version
++            return cached
++        } catch (error: Exception) {
++            Log.w("RideXBridge", "Installed Maps references unavailable", error)
++            return emptyList()
++        }
++    }
++}
