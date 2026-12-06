@@ -83,17 +83,13 @@
       "reactCompiler": true
     },
     "extra": {
-      "router": {},
-      "eas": {
-        "projectId": "f38ca356-4301-4c2b-bf6e-0080d19d134c"
-      }
+      "router": {}
     },
-    "owner": "peterson07",
     "runtimeVersion": {
       "policy": "appVersion"
     },
     "updates": {
-      "url": "https://u.expo.dev/f38ca356-4301-4c2b-bf6e-0080d19d134c"
+      "enabled": false
     }
   }
 }
