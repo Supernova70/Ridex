@@ -8,7 +8,7 @@
 An independent Android companion for the Hero Xtreme 125R.
 Navigation on your instrument cluster. Ride recording on your phone.
 
-[Download APK](https://github.com/Supernova70/Ridex/releases/latest) · [Watch the film](https://github.com/Supernova70/Ridex/releases/download/v0.1.6/Ridex-film.mp4) · [Report an issue](https://github.com/Supernova70/Ridex/issues)
+[Download APK](https://github.com/Supernova70/Ridex/releases/latest) · [Watch the film](#product-film) · [Report an issue](https://github.com/Supernova70/Ridex/issues)
 
 ![Android](https://img.shields.io/badge/platform-Android-3DDC84) ![Expo](https://img.shields.io/badge/Expo-56-000020) ![License](https://img.shields.io/badge/license-MIT-orange)
 </div>
@@ -23,9 +23,7 @@ Navigation on your instrument cluster. Ride recording on your phone.
 
 ## Product film
 
-[![Watch the Ridex product film](assets/images/playstore-banner.png)](https://github.com/Supernova70/Ridex/releases/download/v0.1.6/Ridex-film.mp4)
-
-[Watch or download the narrated product film →](https://github.com/Supernova70/Ridex/releases/download/v0.1.6/Ridex-film.mp4)
+https://github.com/user-attachments/assets/6d8388e5-c852-4a36-acae-77f1242bb007
 
 ## Install
 
