@@ -4,6 +4,8 @@ import { log } from '@/lib/log';
 import * as ble from '@/ble/client';
 import type { BleDevice, ConnectionStatus, DirectionChar } from '@/ble/types';
 import type { BleLifecycleEvent } from '@/ble/client';
+import { useTelemetry } from '@/state/telemetry';
+import { buildNavString, buildRawNavString, validateDiagnosticString } from '@/ble/nav-packet';
 
 const TAG = 'ConnectionStore';
 const WRITE_FAILURE_THRESHOLD = 5;
@@ -23,7 +25,8 @@ type ConnectionStoreState = {
   connect: (deviceId: string) => Promise<void>;
   disconnect: () => Promise<void>;
   sendTestPacket: () => Promise<void>;
-  sendDirectionTest: (direction: DirectionChar, distanceM: number, isUturn?: boolean) => Promise<void>;
+  sendCustomTest: (input: string) => Promise<string>;
+  sendDirectionTest: (direction: DirectionChar, distanceM: number, isUturn?: boolean, rawSuffix?: string, etaHour?: number) => Promise<string>;
 };
 
 type DeviceMap = Map<string, BleDevice>;
@@ -241,18 +244,34 @@ export const useConnection = create<ConnectionStoreState>((set, get) => {
       await get().sendDirectionTest('i', 30, false);
     },
 
-    sendDirectionTest: async (direction, distanceM, isUturn = false) => {
+    sendCustomTest: async (input) => {
+      const payload = validateDiagnosticString(input);
+      if (get().status !== 'connected') throw new Error('Connect to the bike first');
+      if (useTelemetry.getState().hasManeuver) throw new Error('Stop navigation before testing packets');
+      if (!get().isVirtual) await ble.writeDiagnosticString(payload);
+      return payload;
+    },
+
+    sendDirectionTest: async (direction, distanceM, isUturn = false, rawSuffix, etaHour) => {
       const { isVirtual, status } = get();
-      if (status !== 'connected') return;
+      if (status !== 'connected') throw new Error('Connect to the bike first');
+      if (useTelemetry.getState().hasManeuver) throw new Error('Stop navigation before testing packets');
+      const eta = new Date(Date.now() + 10 * 60_000);
+      if (etaHour !== undefined) eta.setHours(etaHour, 7, 0, 0);
+      const payload = rawSuffix === undefined
+        ? buildNavString(direction, distanceM, eta, isUturn)
+        : buildRawNavString(direction, distanceM, eta, rawSuffix);
 
       if (isVirtual) {
         log.info(TAG, `[VIRTUAL] Would send: ${direction}, ${distanceM} m, ETA +10 min`);
-        return;
+        return payload;
       }
 
       try {
-        await ble.writeNavPacket(direction, distanceM, Date.now() + 10 * 60_000, isUturn);
+        if (rawSuffix === undefined) await ble.writeNavPacket(direction, distanceM, eta.getTime(), isUturn);
+        else await ble.writeDiagnosticPacket(direction, distanceM, eta.getTime(), rawSuffix);
         log.info(TAG, `Direction test sent: ${direction}, ${distanceM} m`);
+        return payload;
       } catch (e) {
         log.error(TAG, 'Direction test failed', e);
         throw e;

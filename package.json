@@ -1,7 +1,7 @@
 {
   "name": "ridex-companion",
   "main": "expo-router/entry",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "dependencies": {
     "@expo-google-fonts/geist-mono": "^0.4.2",
     "@expo-google-fonts/inter": "^0.4.2",
@@ -47,6 +47,7 @@
     "typescript": "~6.0.3"
   },
   "scripts": {
+    "test:nav-packets": "node --experimental-strip-types --experimental-transform-types scripts/test-nav-packets.mjs",
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",

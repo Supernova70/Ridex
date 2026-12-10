@@ -12,6 +12,7 @@ export type ConnectionStatus =
   | 'disconnected'
   | 'error';
 
+/** Legacy app maneuver identifiers; nav-packet translates these to wire codes. */
 export type DirectionChar =
   | 'i' | 'I'
   | 'j' | 'J'

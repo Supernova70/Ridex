@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import { buildNavString, buildNavPacket, buildRawNavString, directionForManeuver, validateDiagnosticString } from '../src/ble/nav-packet.ts';
+import { decodeGoogleMapsNotification } from '../src/services/nav-bridge/parser.ts';
+
+const eta = new Date(2026, 11, 11, 20, 36);
+// Independently observed bike results, including both app near/far identifiers.
+for (const [semantic, wire] of [['i','g'],['I','g'],['j','i'],['J','i'],['g','j'],['G','j'],['u','p'],['U','p']]) {
+  assert.equal(buildNavString(semantic, 30, eta), `1${wire}00030108P36M000`);
+  assert.equal(buildNavString(semantic, 1500, eta)[1], wire);
+}
+assert.equal(buildNavString('U', 30, eta, true), '1p00030108P36M000');
+for (const unsupported of ['p','v','V','z','Z','C','B']) {
+  assert.equal(buildNavString(unsupported, 30, eta), '1B00000108P36M000');
+}
+for (const [instruction, wire] of [['Turn left','i'],['Turn right','j'],['Continue straight','g'],['Make a U-turn','p']]) {
+  const decoded = decodeGoogleMapsNotification({title:'30 m',text:instruction}, eta.getTime());
+  assert.equal(decoded.ok, true);
+  assert.equal(buildNavString(decoded.maneuver.dir,30,eta,decoded.maneuver.isUturn)[1], wire);
+  const mapped = directionForManeuver(instruction, 500);
+  assert.equal(buildNavString(mapped.dir,500,eta,mapped.uturn)[1],wire);
+}
+const bytes = buildNavPacket('J',30,eta);
+assert.equal(bytes.length,19);
+assert.equal(bytes[0],10); assert.equal(bytes.at(-1),10);
+assert.equal(String.fromCharCode(...bytes.slice(1,-1)),'1i00030108P36M000');
+for (const [hour, expected] of [[0,'12A07'],[12,'12P07'],[20,'08P07']]) {
+  assert.ok(buildNavString('I',1000,new Date(2026,11,11,hour,7)).includes(`010001${expected}M000`));
+}
+assert.equal(buildRawNavString('u',30,eta,'020'),'1u00030108P36M020');
+assert.equal(buildRawNavString('V',30,eta),'1V00030108P36M000');
+assert.throws(()=>buildRawNavString('\n',30,eta));
+assert.throws(()=>buildRawNavString('g',30,eta,'20'));
+assert.equal(validateDiagnosticString(' 1g00030108P37M000\n'),'1g00030108P37M000');
+for (const invalid of ['1g00030100P37M000','1g00030113P37M000','1g00030108P60M000','1g00030108X37M000','1g00030108P37M00','1g00030108P37M000\n1B00000108P37M000']) {
+  assert.throws(()=>validateDiagnosticString(invalid));
+}
+console.log('BLE wire mapping, navigation sources, framing, distance, ETA and raw diagnostics passed');

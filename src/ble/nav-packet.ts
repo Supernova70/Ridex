@@ -9,6 +9,16 @@ const NEAR_MANEUVER_THRESHOLD_M = 200;
 
 export type EtaInput = Date | number;
 
+/** Accept only complete navigation frames, without surrounding LF bytes. */
+export function validateDiagnosticString(input: string): string {
+  const payload = input.trim();
+  const match = /^1([iIjJgGuUpPvVzZCB])(\d{5})1(\d{2})([AP])(\d{2})M(\d{3})$/.exec(payload);
+  if (!match || Number(match[3]) < 1 || Number(match[3]) > 12 || Number(match[5]) > 59) {
+    throw new Error('Use a 17-character ASCII nav packet, e.g. 1g00030108P37M000. Hour must be 01–12 and minute 00–59. Do not paste hex.');
+  }
+  return payload;
+}
+
 function clampInteger(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.min(max, Math.max(min, Math.round(value)));
@@ -33,11 +43,33 @@ export function buildNavString(
   eta: EtaInput,
   isUturn = false,
 ): string {
+  // DirectionChar is the app's legacy maneuver vocabulary, NOT a wire code.
+  // Parked-bike tests: i=left, j=right, g=straight, p=U-turn.
+  // Only tested lowercase variants are emitted, at every distance. Case and
+  // roundabout suffix semantics remain unverified.
+  const wire = isUturn || direction === 'u' || direction === 'U' ? 'p'
+    : direction === 'i' || direction === 'I' ? 'g'
+    : direction === 'j' || direction === 'J' ? 'i'
+    : direction === 'g' || direction === 'G' ? 'j'
+    : 'B';
+  // Unsupported maneuvers clear guidance; never send a guessed arrow.
+  return buildRawNavString(wire, wire === 'B' ? 0 : distanceM, eta, '000');
+}
+
+/** Diagnostic-only wire encoder. Never use raw codes for normal navigation. */
+export function buildRawNavString(
+  direction: string,
+  distanceM: number,
+  eta: EtaInput,
+  suffix = '000',
+): string {
+  if (!/^[iIjJgGuUpPvVzZCB]$/.test(direction) || !/^\d{3}$/.test(suffix)) {
+    throw new Error('Invalid diagnostic direction or suffix');
+  }
   const distanceStr = String(clampInteger(distanceM, 0, 99999)).padStart(5, '0');
   const { hour, period, minute } = formatEta(eta);
-  const modeStr = isUturn ? '020' : '000';
 
-  return `1${direction}${distanceStr}1${hour}${period}${minute}M${modeStr}`;
+  return `1${direction}${distanceStr}1${hour}${period}${minute}M${suffix}`;
 }
 
 export function buildNavPacket(

@@ -23,7 +23,7 @@ interface TelemetryState {
   currentEtaAtMs: number | null;
   /** Bridge data expires independently of GPS updates. Null for in-app routing. */
   maneuverExpiresAt: number | null;
-  /** True only when the active maneuver is a U-turn (drives MODE=020 vs 000). */
+  /** True only for a U-turn; encoder emits verified wire p / suffix 000. */
   isUturn: boolean;
   /** False until a navigation source has supplied a real maneuver. */
   hasManeuver: boolean;

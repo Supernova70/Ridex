@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
+import * as packetCodec from '../src/ble/nav-packet.ts';
 
 function harness(file, mocks) {
   const timers = new Map(); let timerId=0;
@@ -192,9 +193,13 @@ send();await flush();assert.equal(physicalWrites,2,'Unknown ETA cannot fabricate
 console.log('Virtual isolation, queued-stop protection, one in-flight write, latest frame, expiry and unknown ETA passed');
 
 let lifecycleCallback;
+let diagnosticActive = false;
+const diagnosticWrites = [];
 const connectionHarness=harness('../src/state/connection.ts',{
  'zustand':{create},
- '@/ble/client':{subscribeToLifecycle(callback){lifecycleCallback=callback;},stopScan(){lifecycleCallback({type:'scanStopped'});},async disconnect(){await Promise.resolve();lifecycleCallback({type:'disconnected',unexpected:false});}},
+ '@/state/telemetry':{useTelemetry:{getState:()=>({hasManeuver:diagnosticActive})}},
+ '@/ble/nav-packet':packetCodec,
+ '@/ble/client':{async writeDiagnosticString(payload){diagnosticWrites.push(payload);},async writeNavPacket(...args){diagnosticWrites.push(args);},subscribeToLifecycle(callback){lifecycleCallback=callback;},stopScan(){lifecycleCallback({type:'scanStopped'});},async disconnect(){await Promise.resolve();lifecycleCallback({type:'disconnected',unexpected:false});}},
 });
 const virtualStore=connectionHarness.api.useConnection;
 virtualStore.getState().setVirtual(true);await flush();
@@ -202,6 +207,18 @@ for (const event of [{type:'scanStopped'},{type:'connectError',message:'late'},{
 assert.equal(virtualStore.getState().status,'connected');
 assert.equal(virtualStore.getState().deviceId,'virtual');
 assert.equal(virtualStore.getState().isVirtual,true);
+assert.equal(await virtualStore.getState().sendCustomTest('1g00030108P37M000'),'1g00030108P37M000');
+assert.equal(diagnosticWrites.length,0,'Virtual diagnostics never touch the radio');
+diagnosticActive=true;
+await assert.rejects(virtualStore.getState().sendCustomTest('1g00030108P37M000'),/Stop navigation/);
+await assert.rejects(virtualStore.getState().sendDirectionTest('i',30),/Stop navigation/);
+diagnosticActive=false;
 virtualStore.getState().setVirtual(false);
 assert.equal(virtualStore.getState().status,'idle');
+await assert.rejects(virtualStore.getState().sendCustomTest('1g00030108P37M000'),/Connect/);
+Object.assign(virtualStore.getState(), {status:'connected',isVirtual:false});
+await virtualStore.getState().sendCustomTest('1g00030108P37M000');
+assert.deepEqual(diagnosticWrites,['1g00030108P37M000'],'One tap writes exactly one unchanged custom payload');
+await assert.rejects(virtualStore.getState().sendCustomTest('0A 31 67'),/17-character/);
+assert.equal(diagnosticWrites.length,1,'Invalid input never reaches the radio');
 console.log('Late physical-radio callbacks cannot disconnect the virtual bike');

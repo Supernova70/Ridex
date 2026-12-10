@@ -51,8 +51,9 @@ export function suspendDispatch(): void {
 
 // ─── Distance-variant helper ─────────────────────────────────────────────────
 /**
- * Lower-case i/j/g/u are near-turn variants; upper-case variants are farther
- * away. v/V are different directions (bear left/right), not a case pair.
+ * Preserve legacy app identifiers for UI/parser compatibility. These are not
+ * literal wire codes: nav-packet.ts translates them to tested bike symbols.
+ * Wire case/animation and bear/sharp symbols still need hardware verification.
  */
 function applyDistanceVariant(base: DirectionChar, distanceM: number): DirectionChar {
   if (base === 'B' || base === 'C' || base === 'p' || base === 'v' || base === 'V') {

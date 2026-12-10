@@ -10,7 +10,7 @@ import {
   type BleDevice,
   type DirectionChar,
 } from './types';
-import { buildNavPacket, buildUserPacket } from './nav-packet';
+import { buildNavPacket, buildRawNavString, buildUserPacket, validateDiagnosticString } from './nav-packet';
 
 const TAG = 'BLE';
 const SCAN_TIMEOUT_MS = 15000;
@@ -369,6 +369,22 @@ export async function writeNavPacket(
     recordWriteFailure(message);
     throw e;
   }
+}
+
+/** One-shot diagnostic write, deliberately bypasses semantic mapping. */
+export async function writeDiagnosticPacket(direction: string, distanceM: number, eta: number, suffix: string): Promise<string> {
+  const payload = buildRawNavString(direction, distanceM, eta, suffix);
+  return writeDiagnosticString(payload);
+}
+
+export async function writeDiagnosticString(input: string): Promise<string> {
+  const payload = validateDiagnosticString(input);
+  if (!connectedDevice) throw new Error('Bike is not connected');
+  await connectedDevice.writeCharacteristicWithoutResponseForService(
+    BLE_SERVICE_UUID, BLE_WRITE_CHAR_UUID,
+    Buffer.from(`\n${payload}\n`, 'ascii').toString('base64'),
+  );
+  return payload;
 }
 
 export async function writeUserPacket(name: string): Promise<void> {

@@ -70,15 +70,19 @@ const DIRECTION_TESTS: {
   direction: DirectionChar;
   distanceM: number;
   isUturn?: boolean;
+  rawSuffix?: string;
+  etaHour?: number;
 }[] = [
   { label: 'STRAIGHT', direction: 'i', distanceM: 30 },
   { label: 'LEFT', direction: 'j', distanceM: 30 },
   { label: 'RIGHT', direction: 'g', distanceM: 30 },
   { label: 'U-TURN', direction: 'u', distanceM: 30, isUturn: true },
-  { label: 'SHARP', direction: 'p', distanceM: 30 },
-  { label: 'BEAR L', direction: 'v', distanceM: 30 },
-  { label: 'BEAR R', direction: 'V', distanceM: 30 },
-  { label: 'ARRIVE', direction: 'B', distanceM: 0 },
+  { label: 'CLEAR', direction: 'B', distanceM: 0 },
+  ...(['i', 'I', 'j', 'J', 'g', 'G', 'u', 'U', 'p', 'v', 'V', 'z', 'Z'] as DirectionChar[])
+    .map(direction => ({ label: `RAW ${direction} / 000`, direction, distanceM: 30, rawSuffix: '000' })),
+  ...['010', '020', '030'].map(rawSuffix => ({ label: `RAW u / ${rawSuffix}`, direction: 'u' as DirectionChar, distanceM: 30, rawSuffix })),
+  ...[0, 50, 199, 200, 500, 999, 1000, 1500].map(distanceM => ({ label: `DIST ${distanceM} m`, direction: 'g' as DirectionChar, distanceM, rawSuffix: '000' })),
+  ...[0, 12, 20].map(etaHour => ({ label: `ETA ${etaHour}:07`, direction: 'g' as DirectionChar, distanceM: 30, rawSuffix: '000', etaHour })),
 ];
 
 function Divider() {
@@ -470,9 +474,27 @@ export default function SettingsScreen() {
   const setProtomapsApiKey = useSettingsStore((s) => s.setProtomapsApiKey);
 
   const [showProtocol, setShowProtocol] = useState(false);
+  const [customPacket, setCustomPacket] = useState('1g00030108P37M000');
+  const [customSending, setCustomSending] = useState(false);
+  const [lastCustomPacket, setLastCustomPacket] = useState('');
   const appVersion = useUpdater((s) => s.currentVersion);
 
   const isConnected = connStatus === 'connected';
+
+  const handleCustomPacket = async () => {
+    if (customSending) return;
+    setCustomSending(true);
+    try {
+      const payload = await useConnection.getState().sendCustomTest(customPacket);
+      const hex = [10, ...Array.from(payload, c => c.charCodeAt(0)), 10]
+        .map(byte => byte.toString(16).padStart(2, '0')).join(' ');
+      setLastCustomPacket(`${isVirtual ? 'VIRTUAL — not sent' : 'SENT ONCE'}\n${payload}\nHEX ${hex}`);
+    } catch (error) {
+      Alert.alert('Custom packet', error instanceof Error ? error.message : 'Packet could not be sent');
+    } finally {
+      setCustomSending(false);
+    }
+  };
 
   const openScan = useCallback(() => router.push('/scan'), []);
 
@@ -500,14 +522,19 @@ export default function SettingsScreen() {
     direction: DirectionChar,
     distanceM: number,
     isUturn = false,
+    rawSuffix?: string,
+    etaHour?: number,
   ) => {
     try {
-      await sendDirectionTest(direction, distanceM, isUturn);
+      const payload = await sendDirectionTest(direction, distanceM, isUturn, rawSuffix, etaHour);
+      const hex = [10, ...Array.from(payload, c => c.charCodeAt(0)), 10]
+        .map(byte => byte.toString(16).padStart(2, '0')).join(' ');
+      Alert.alert(isVirtual ? 'Virtual packet — not transmitted' : 'One packet sent', `${payload}\n\nHEX: ${hex}\n\nRecord the symbol, distance, ETA, and whether it blinks. This test does not repeat at the selected BLE rate.`);
     } catch (e) {
       log.error(TAG, 'Direction test failed', e);
-      Alert.alert('Direction test', 'BLE write failed — check the connection and logs.');
+      Alert.alert('Direction test', e instanceof Error ? e.message : 'BLE write failed — check the connection and logs.');
     }
-  }, [sendDirectionTest]);
+  }, [sendDirectionTest, isVirtual]);
 
   const statusText = isConnected
     ? isVirtual
@@ -621,8 +648,21 @@ export default function SettingsScreen() {
                 <View style={styles.directionTests}>
                   <Text style={styles.directionTitle}>CLUSTER ARROW TESTS</Text>
                   <Text style={styles.directionHelp}>
-                    Tap one, then confirm the matching arrow and distance on the bike.
+                    Park and stop navigation first. Each tap sends once; the BLE rate does not apply. RAW tests use literal wire codes, not maneuver labels. Bear/sharp guidance is unverified and currently clears the bike display; use the phone instruction.
                   </Text>
+                  <Text style={styles.directionTitle}>CUSTOM ASCII PACKET</Text>
+                  <TextInput
+                    accessibilityLabel="Custom ASCII navigation packet"
+                    value={customPacket}
+                    onChangeText={setCustomPacket}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    spellCheck={false}
+                    style={{ color: colors.onSurface, borderColor: colors.primary, borderWidth: 1, padding: 12, marginVertical: 8 }}
+                  />
+                  <PrimaryButton label={customSending ? 'Sending…' : 'Send custom packet once'} onPress={() => void handleCustomPacket()} loading={customSending} />
+                  <Text style={styles.directionHelp}>Paste ASCII from the test worksheet. Newline framing is added automatically. Fixed ETA stays exactly as entered; no +10 minute adjustment.</Text>
+                  {lastCustomPacket !== '' && <Text selectable style={styles.directionHelp}>{lastCustomPacket}</Text>}
                   <View style={styles.rateChips}>
                     {DIRECTION_TESTS.map((test) => (
                       <Pressable
@@ -632,6 +672,8 @@ export default function SettingsScreen() {
                           test.direction,
                           test.distanceM,
                           test.isUturn,
+                          test.rawSuffix,
+                          test.etaHour,
                         )}
                         style={({ pressed }) => [styles.rateChip, pressed && styles.rateChipPressed]}
                       >
