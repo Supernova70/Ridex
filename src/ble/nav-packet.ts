@@ -94,6 +94,11 @@ export function directionForManeuver(
   const near = distanceM < NEAR_MANEUVER_THRESHOLD_M;
   const normalized = maneuver.toLowerCase().replace(/[\s_]+/g, '-');
 
+  // Routing providers may include an exit-side modifier. Do not interpret that
+  // as a verified left/right arrow until roundabout fields have been decoded.
+  if (normalized.includes('roundabout') || normalized.includes('rotary')) {
+    return { dir: 'C', uturn: false };
+  }
   if (normalized.includes('recalculat')) return { dir: 'C', uturn: false };
   if (normalized.includes('arriv') || normalized.includes('waypoint')) {
     return { dir: 'B', uturn: false };

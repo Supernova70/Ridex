@@ -9,6 +9,10 @@ for (const [semantic, wire] of [['i','g'],['I','g'],['j','i'],['J','i'],['g','j'
   assert.equal(buildNavString(semantic, 1500, eta)[1], wire);
 }
 assert.equal(buildNavString('U', 30, eta, true), '1p00030108P36M000');
+for (const instruction of ['roundabout', 'roundabout-left', 'exit-roundabout-right', 'rotary-straight']) {
+  const mapped = directionForManeuver(instruction, 30);
+  assert.equal(buildNavString(mapped.dir,30,eta,mapped.uturn), '1B00000108P36M000');
+}
 for (const unsupported of ['p','v','V','z','Z','C','B']) {
   assert.equal(buildNavString(unsupported, 30, eta), '1B00000108P36M000');
 }
