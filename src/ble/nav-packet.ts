@@ -12,9 +12,9 @@ export type EtaInput = Date | number;
 /** Accept only complete navigation frames, without surrounding LF bytes. */
 export function validateDiagnosticString(input: string): string {
   const payload = input.trim();
-  const match = /^1([iIjJgGuUpPvVzZCB])(\d{5})1(\d{2})([AP])(\d{2})M(\d{3})$/.exec(payload);
+  const match = /^1([A-Za-z])(\d{5})1(\d{2})([AP])(\d{2})([MK])(\d{3})$/.exec(payload);
   if (!match || Number(match[3]) < 1 || Number(match[3]) > 12 || Number(match[5]) > 59) {
-    throw new Error('Use a 17-character ASCII nav packet, e.g. 1g00030108P37M000. Hour must be 01–12 and minute 00–59. Do not paste hex.');
+    throw new Error('Use a 17-character ASCII nav packet, e.g. 1g00030108P37M000. Use one direction letter, five distance digits, hour 01–12, A/P, minute 00–59, M/K, and three suffix digits.');
   }
   return payload;
 }

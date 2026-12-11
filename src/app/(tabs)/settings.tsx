@@ -85,6 +85,56 @@ const DIRECTION_TESTS: {
   ...[0, 12, 20].map(etaHour => ({ label: `ETA ${etaHour}:07`, direction: 'g' as DirectionChar, distanceM: 30, rawSuffix: '000', etaHour })),
 ];
 
+const PACKET_EXPERIMENTS = [
+  {
+    title: 'DIRECTION DISCOVERY',
+    help: 'Compare shapes and blinking at 30 m. e was found in an older capture. Other letters here are unverified candidates.',
+    tests: ['e', 'E', 'P', 'x', 'X', 'w', 'W', 'y', 'Y'].map(code => ({
+      label: `RAW ${code} / 000`, payload: `1${code}00030108P37M000`,
+    })),
+  },
+  {
+    title: 'ROUNDABOUT AND SUFFIX',
+    help: 'Compare the exit digit and arrow shape. Clear between cases. Values beyond exit 3 are unverified.',
+    tests: [
+      ...['u', 'U', 'v', 'V'].flatMap(code => ['000', '010', '020', '030', '040'].map(suffix => ({
+        label: `${code} / ${suffix}`, payload: `1${code}00030108P37M${suffix}`,
+      }))),
+      ...['000', '001', '010', '100'].map(suffix => ({ label: `i / ${suffix}`, payload: `1i00030108P37M${suffix}` })),
+    ],
+  },
+  {
+    title: 'DISTANCE AND UNIT EXPERIMENTS',
+    help: 'Record the number, decimal point and m/km label. M packets use the existing format. K is an unverified unit hypothesis. The number is a raw field value.',
+    tests: [
+      ...[999, 1000, 1500, 5000, 9999, 10000].map(value => ({
+        label: `M / ${value}`, payload: `1g${String(value).padStart(5, '0')}108P37M000`,
+      })),
+      ...[1, 10, 15, 1000, 1500].map(value => ({
+        label: `K? / ${value}`, payload: `1g${String(value).padStart(5, '0')}108P37K000`,
+      })),
+    ],
+  },
+  {
+    title: 'ETA BOUNDARIES',
+    help: 'Only the ETA changes. Record the displayed hour, minutes and AM/PM.',
+    tests: [
+      ['12:00 AM', '12A00'], ['12:07 AM', '12A07'], ['11:59 AM', '11A59'],
+      ['12:00 PM', '12P00'], ['12:07 PM', '12P07'], ['11:59 PM', '11P59'],
+    ].map(([label, clock]) => ({ label, payload: `1g000301${clock}M000` })),
+  },
+  {
+    title: 'CLEAR AND PERSISTENCE',
+    help: 'Send baseline once and time how long it stays. Compare B at zero and 30 m, then C. Restore baseline after each case.',
+    tests: [
+      { label: 'BASELINE', payload: '1g00030108P37M000' },
+      { label: 'B / 0 m', payload: '1B00000108P37M000' },
+      { label: 'B / 30 m', payload: '1B00030108P37M000' },
+      { label: 'C / 0 m', payload: '1C00000108P37M000' },
+    ],
+  },
+];
+
 function Divider() {
   return <View style={styles.divider} />;
 }
@@ -481,14 +531,16 @@ export default function SettingsScreen() {
 
   const isConnected = connStatus === 'connected';
 
-  const handleCustomPacket = async () => {
+  const handleCustomPacket = async (input = customPacket, label = 'Custom packet') => {
     if (customSending) return;
     setCustomSending(true);
     try {
-      const payload = await useConnection.getState().sendCustomTest(customPacket);
+      const payload = await useConnection.getState().sendCustomTest(input);
       const hex = [10, ...Array.from(payload, c => c.charCodeAt(0)), 10]
         .map(byte => byte.toString(16).padStart(2, '0')).join(' ');
-      setLastCustomPacket(`${isVirtual ? 'VIRTUAL — not sent' : 'SENT ONCE'}\n${payload}\nHEX ${hex}`);
+      const result = `${isVirtual ? 'VIRTUAL — not sent' : 'SENT ONCE'}\n${label}\n${payload}\nHEX ${hex}`;
+      setLastCustomPacket(result);
+      Alert.alert(label, result);
     } catch (error) {
       Alert.alert('Custom packet', error instanceof Error ? error.message : 'Packet could not be sent');
     } finally {
@@ -663,6 +715,34 @@ export default function SettingsScreen() {
                   <PrimaryButton label={customSending ? 'Sending…' : 'Send custom packet once'} onPress={() => void handleCustomPacket()} loading={customSending} />
                   <Text style={styles.directionHelp}>Paste ASCII from the test worksheet. Newline framing is added automatically. Fixed ETA stays exactly as entered; no +10 minute adjustment.</Text>
                   {lastCustomPacket !== '' && <Text selectable style={styles.directionHelp}>{lastCustomPacket}</Text>}
+                  <Text style={styles.directionTitle}>NEXT PACKET TESTS</Text>
+                  <Text style={styles.directionHelp}>Choose a test to preview its exact packet, then send once. All experiments keep ETA at 8:37 PM unless testing ETA.</Text>
+                  {PACKET_EXPERIMENTS.map(group => (
+                    <View key={group.title}>
+                      <Text style={styles.directionTitle}>{group.title}</Text>
+                      <Text style={styles.directionHelp}>{group.help}</Text>
+                      <View style={styles.rateChips}>
+                        {group.tests.map(test => (
+                          <Pressable
+                            key={test.label}
+                            accessibilityLabel={`Preview ${test.label} packet`}
+                            disabled={customSending}
+                            onPress={() => {
+                              setCustomPacket(test.payload);
+                              Alert.alert(test.label, test.payload, [
+                                { text: 'Keep in custom field', style: 'cancel' },
+                                { text: isVirtual ? 'Preview virtually' : 'Send once', onPress: () => void handleCustomPacket(test.payload, test.label) },
+                              ]);
+                            }}
+                            style={({ pressed }) => [styles.rateChip, pressed && styles.rateChipPressed]}
+                          >
+                            <Text style={styles.rateChipLabel}>{test.label}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </View>
+                  ))}
+                  <Text style={styles.directionTitle}>ORIGINAL BASELINE TESTS</Text>
                   <View style={styles.rateChips}>
                     {DIRECTION_TESTS.map((test) => (
                       <Pressable

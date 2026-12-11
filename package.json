@@ -1,7 +1,7 @@
 {
   "name": "ridex-companion",
   "main": "expo-router/entry",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "dependencies": {
     "@expo-google-fonts/geist-mono": "^0.4.2",
     "@expo-google-fonts/inter": "^0.4.2",

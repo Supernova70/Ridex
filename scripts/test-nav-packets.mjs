@@ -56,6 +56,9 @@ assert.equal(buildRawNavString('V',30,eta),'1V00030108P36M000');
 assert.throws(()=>buildRawNavString('\n',30,eta));
 assert.throws(()=>buildRawNavString('g',30,eta,'20'));
 assert.equal(validateDiagnosticString(' 1g00030108P37M000\n'),'1g00030108P37M000');
+assert.equal(validateDiagnosticString('1e00030108P37M000'), '1e00030108P37M000');
+assert.equal(validateDiagnosticString('1g01500108P37K000'), '1g01500108P37K000');
+assert.throws(() => validateDiagnosticString('1g01500108P37X000'));
 for (const invalid of ['1g00030100P37M000','1g00030113P37M000','1g00030108P60M000','1g00030108X37M000','1g00030108P37M00','1g00030108P37M000\n1B00000108P37M000']) {
   assert.throws(()=>validateDiagnosticString(invalid));
 }
