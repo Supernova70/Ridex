@@ -21,6 +21,7 @@ export type DirectionChar =
   | 'p'
   | 'v' | 'V'
   | 'z' | 'Z'
+  | 'fork-left' | 'roundabout'
   | 'C'
   | 'B';
 

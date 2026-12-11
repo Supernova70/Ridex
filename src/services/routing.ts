@@ -15,6 +15,7 @@
  */
 
 import { getOlaApiKey } from '@/config/keys';
+import { readRoundaboutExit } from '@/ble/nav-packet';
 import { log } from '@/lib/log';
 
 const TAG = 'Route';
@@ -26,6 +27,7 @@ const TIMEOUT_MS = 8000;
 
 export interface RouteStep {
   maneuver: string;
+  roundaboutExit?: number;
   instruction: string;
   name: string;
   distance: number;
@@ -149,11 +151,13 @@ function parseOlaRoute(route: any): PlannedRoute {
       const duration = step.duration?.value ?? step.duration ?? 0;
 
       // OSRM splits the direction across type="turn" and modifier="left".
-      const maneuver = typeof step.maneuver === 'string'
+      const describedExit = readRoundaboutExit(instruction.trim());
+      const maneuver = typeof step.maneuver === 'string' && step.maneuver
         ? step.maneuver
-        : [step.maneuver?.type, step.maneuver?.modifier].filter(Boolean).join('-') || 'straight';
+        : [step.maneuver?.type, step.maneuver?.modifier].filter(Boolean).join('-') || (describedExit === undefined ? 'straight' : 'roundabout');
 
-      steps.push({ maneuver, instruction, name: step.name ?? '', distance, duration, lat, lon });
+      const roundaboutExit = step.maneuver?.exit ?? describedExit;
+      steps.push({ maneuver, roundaboutExit, instruction, name: step.name ?? '', distance, duration, lat, lon });
     }
   }
 
@@ -239,6 +243,7 @@ function parseOsrmRoute(route: any): PlannedRoute {
         .join('-') || 'straight';
       steps.push({
         maneuver,
+        roundaboutExit: step.maneuver?.exit,
         instruction: step.name
           ? `${maneuver} on ${step.name}`
           : 'Continue',

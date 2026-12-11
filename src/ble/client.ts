@@ -346,6 +346,7 @@ export async function writeNavPacket(
   distanceM: number,
   etaAtMs: number,
   isUturn = false,
+  roundaboutExit?: number,
 ): Promise<void> {
   if (!connectedDevice) {
     const error = new Error('Cannot write nav packet: bike is not connected');
@@ -353,7 +354,7 @@ export async function writeNavPacket(
     throw error;
   }
 
-  const bytes = buildNavPacket(direction, distanceM, etaAtMs, isUturn);
+  const bytes = buildNavPacket(direction, distanceM, etaAtMs, isUturn, roundaboutExit);
   const base64 = Buffer.from(bytes).toString('base64');
 
   try {

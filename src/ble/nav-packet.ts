@@ -42,18 +42,31 @@ export function buildNavString(
   distanceM: number,
   eta: EtaInput,
   isUturn = false,
+  roundaboutExit?: number,
 ): string {
-  // DirectionChar is the app's legacy maneuver vocabulary, NOT a wire code.
-  // Parked-bike tests: i=left, j=right, g=straight, p=U-turn.
-  // Only tested lowercase variants are emitted, at every distance. Case and
-  // roundabout suffix semantics remain unverified.
+  // Reuse the app's near/far threshold for blinking and steady basic arrows.
+  const near = Math.round(distanceM) < NEAR_MANEUVER_THRESHOLD_M;
+  if (direction === 'roundabout' && isSupportedRoundaboutExit(roundaboutExit)) {
+    return buildRawNavString('u', distanceM, eta, `0${roundaboutExit}0`);
+  }
   const wire = isUturn || direction === 'u' || direction === 'U' ? 'p'
-    : direction === 'i' || direction === 'I' ? 'g'
-    : direction === 'j' || direction === 'J' ? 'i'
-    : direction === 'g' || direction === 'G' ? 'j'
+    : direction === 'i' || direction === 'I' ? (near ? 'g' : 'G')
+    : direction === 'j' || direction === 'J' ? (near ? 'i' : 'I')
+    : direction === 'g' || direction === 'G' ? (near ? 'j' : 'J')
+    : direction === 'fork-left' ? 'z'
     : 'B';
   // Unsupported maneuvers clear guidance; never send a guessed arrow.
   return buildRawNavString(wire, wire === 'B' ? 0 : distanceM, eta, '000');
+}
+
+export function isSupportedRoundaboutExit(exit: unknown): exit is number {
+  return exit === 1 || exit === 2 || exit === 3;
+}
+
+/** Read only explicit numbered roundabout instructions. */
+export function readRoundaboutExit(instruction: string): number | undefined {
+  const match = /^(?:at the (?:roundabout|rotary),?\s+take (?:the )?(?:(\d+)(?:st|nd|rd|th) exit|exit (\d+))\b|take (?:the )?(\d+)(?:st|nd|rd|th) exit at the (?:roundabout|rotary)\b)/i.exec(instruction);
+  return match ? Number(match[1] ?? match[2] ?? match[3]) : undefined;
 }
 
 /** Diagnostic-only wire encoder. Never use raw codes for normal navigation. */
@@ -77,8 +90,9 @@ export function buildNavPacket(
   distanceM: number,
   eta: EtaInput,
   isUturn = false,
+  roundaboutExit?: number,
 ): number[] {
-  const navString = buildNavString(direction, distanceM, eta, isUturn);
+  const navString = buildNavString(direction, distanceM, eta, isUturn, roundaboutExit);
   const bytes: number[] = [0x0a];
   for (let i = 0; i < navString.length; i++) {
     bytes.push(navString.charCodeAt(i));
@@ -94,11 +108,12 @@ export function directionForManeuver(
   const near = distanceM < NEAR_MANEUVER_THRESHOLD_M;
   const normalized = maneuver.toLowerCase().replace(/[\s_]+/g, '-');
 
-  // Routing providers may include an exit-side modifier. Do not interpret that
-  // as a verified left/right arrow until roundabout fields have been decoded.
   if (normalized.includes('roundabout') || normalized.includes('rotary')) {
-    return { dir: 'C', uturn: false };
+    const entry = /^(?:roundabout|rotary)(?:$|-)/.test(normalized) && !normalized.startsWith('roundabout-turn');
+    return { dir: entry ? 'roundabout' : 'C', uturn: false };
   }
+  if (/^fork-(?:slight-)?left$/.test(normalized)) return { dir: 'fork-left', uturn: false };
+  if (normalized.startsWith('fork-')) return { dir: 'C', uturn: false };
   if (normalized.includes('recalculat')) return { dir: 'C', uturn: false };
   if (normalized.includes('arriv') || normalized.includes('waypoint')) {
     return { dir: 'B', uturn: false };

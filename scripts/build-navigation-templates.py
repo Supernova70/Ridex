@@ -10,7 +10,7 @@ OUT = ROOT / 'assets/navigation-templates'
 OUT.mkdir(parents=True, exist_ok=True)
 revision = '10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7'  # Pinned upstream commit.
 BASE = f'https://raw.githubusercontent.com/google/material-design-icons/{revision}'
-classes = {'straight':'I', 'turn_left':'J', 'turn_right':'G', 'turn_slight_left':'v', 'turn_slight_right':'V', 'turn_sharp_left':'p', 'turn_sharp_right':'p', 'u_turn_left':'U', 'u_turn_right':'U', 'fork_left':'v', 'fork_right':'V', 'ramp_left':'v', 'ramp_right':'V', 'roundabout_left':None, 'roundabout_right':None, 'merge':None}
+classes = {'straight':'I', 'turn_left':'J', 'turn_right':'G', 'turn_slight_left':'v', 'turn_slight_right':'V', 'turn_sharp_left':'p', 'turn_sharp_right':'p', 'u_turn_left':'U', 'u_turn_right':'U', 'fork_left':'fork-left', 'fork_right':'V', 'ramp_left':'v', 'ramp_right':'V', 'roundabout_left':None, 'roundabout_right':None, 'merge':None}
 entries=[]; manifest=[]
 for name,direction in classes.items():
     for style in ['materialicons','materialiconsround','materialiconssharp']:

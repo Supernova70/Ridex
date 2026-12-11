@@ -520,7 +520,7 @@ export function BridgePanel({
         <Text style={styles.panelBody}>{copy.body}</Text>
         {riding && isVirtual && <Text selectable style={styles.bridgeDiagnostic}>
           {fresh && maneuver.hasManeuver
-            ? `VIRTUAL · ${maneuver.currentDirection.toUpperCase() === 'J' ? 'Left' : maneuver.currentDirection.toUpperCase() === 'G' ? 'Right' : maneuver.currentDirection.toUpperCase() === 'U' ? 'U-turn' : maneuver.currentDirection === 'v' ? 'Bear left' : maneuver.currentDirection === 'V' ? 'Bear right' : maneuver.currentDirection === 'B' ? 'Arrival' : maneuver.currentDirection === 'p' ? 'Sharp turn (side unverified)' : 'Straight'} · ${fmtDist(maneuver.currentDistanceM)} · ETA ${maneuver.currentEtaAtMs == null ? 'unknown' : fmtClock(maneuver.currentEtaAtMs)}`
+            ? `VIRTUAL · ${maneuver.currentDirection.toUpperCase() === 'J' ? 'Left' : maneuver.currentDirection.toUpperCase() === 'G' ? 'Right' : maneuver.currentDirection.toUpperCase() === 'U' ? 'U-turn' : maneuver.currentDirection === 'v' ? 'Bear left' : maneuver.currentDirection === 'V' ? 'Bear right' : maneuver.currentDirection === 'fork-left' ? 'Left fork' : maneuver.currentDirection === 'roundabout' ? 'Roundabout' : maneuver.currentDirection === 'C' ? 'Clear' : maneuver.currentDirection === 'B' ? 'Arrival' : maneuver.currentDirection === 'p' ? 'Sharp turn (side unverified)' : 'Straight'} · ${fmtDist(maneuver.currentDistanceM)} · ETA ${maneuver.currentEtaAtMs == null ? 'unknown' : fmtClock(maneuver.currentEtaAtMs)}`
             : 'VIRTUAL · Guidance suspended / waiting'}
         </Text>}
         {riding && lastIconHash ? (

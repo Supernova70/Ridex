@@ -25,13 +25,14 @@ interface TelemetryState {
   maneuverExpiresAt: number | null;
   /** True only for a U-turn; encoder emits verified wire p / suffix 000. */
   isUturn: boolean;
+  roundaboutExit?: number;
   /** False until a navigation source has supplied a real maneuver. */
   hasManeuver: boolean;
   /** Epoch ms of the last telemetry write. 0 until the first GPS tick. */
   lastUpdatedAt: number;
 
   /** Set the maneuver — called by whichever nav source is active. */
-  setManeuver: (dir: DirectionChar, distanceM: number, etaAtMs: number | null, isUturn: boolean) => void;
+  setManeuver: (dir: DirectionChar, distanceM: number, etaAtMs: number | null, isUturn: boolean, roundaboutExit?: number) => void;
   /** Update live GPS speed every tick. */
   setSpeed: (kmh: number) => void;
   /** Reset to defaults — call on ride end. */
@@ -45,6 +46,7 @@ const DEFAULTS = {
   currentEtaAtMs: null as number | null,
   maneuverExpiresAt: null as number | null,
   isUturn: false,
+  roundaboutExit: undefined as number | undefined,
   hasManeuver: false,
   lastUpdatedAt: 0,
 };
@@ -52,11 +54,12 @@ const DEFAULTS = {
 export const useTelemetry = create<TelemetryState>((set) => ({
   ...DEFAULTS,
 
-  setManeuver: (dir, distanceM, etaAtMs, isUturn) => set({
+  setManeuver: (dir, distanceM, etaAtMs, isUturn, roundaboutExit) => set({
     currentDirection: dir,
     currentDistanceM: Math.max(0, Math.round(distanceM)),
     currentEtaAtMs: etaAtMs,
     isUturn,
+    roundaboutExit,
     hasManeuver: true,
     lastUpdatedAt: Date.now(),
   }),

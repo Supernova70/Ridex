@@ -27,7 +27,7 @@ let dispatchGeneration = 0;
 let arrivalStopTimer: ReturnType<typeof setTimeout> | null = null;
 
 function shouldDispatch(next: ParsedManeuver): boolean {
-  const frame = `${applyDistanceVariant(next.dir, next.distanceM)}:${next.distanceM}:${Math.floor((next.etaAtMs ?? 0) / 60_000)}:${next.isUturn}`;
+  const frame = `${applyDistanceVariant(next.dir, next.distanceM)}:${next.distanceM}:${Math.floor((next.etaAtMs ?? 0) / 60_000)}:${next.isUturn}:${next.roundaboutExit ?? ''}`;
   if (lastFrame === frame) return false;
   lastFrame = frame;
   return true;
@@ -53,10 +53,10 @@ export function suspendDispatch(): void {
 /**
  * Preserve legacy app identifiers for UI/parser compatibility. These are not
  * literal wire codes: nav-packet.ts translates them to tested bike symbols.
- * Wire case/animation and bear/sharp symbols still need hardware verification.
+ * The shared encoder selects the wire case based on distance.
  */
 function applyDistanceVariant(base: DirectionChar, distanceM: number): DirectionChar {
-  if (base === 'B' || base === 'C' || base === 'p' || base === 'v' || base === 'V') {
+  if (base === 'B' || base === 'C' || base === 'p' || base === 'v' || base === 'V' || base === 'fork-left' || base === 'roundabout') {
     return base;
   }
   return (distanceM < NEAR_MANEUVER_THRESHOLD_M
@@ -107,7 +107,7 @@ export function dispatchManeuver(parsed: ParsedManeuver | null): void {
   const dir = applyDistanceVariant(parsed.dir, parsed.distanceM);
 
   // 1. Update telemetry store (the BLE loop will pick this up at next tick)
-  useTelemetry.getState().setManeuver(dir, parsed.distanceM, etaAtMs, parsed.isUturn);
+  useTelemetry.getState().setManeuver(dir, parsed.distanceM, etaAtMs, parsed.isUturn, parsed.roundaboutExit);
 
   // The loop intentionally starts only after the first validated maneuver, so
   // a newly-started ride can never transmit the telemetry defaults.

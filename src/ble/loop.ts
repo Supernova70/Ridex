@@ -98,7 +98,7 @@ export function sendNavFrameNow(
         (current.maneuverExpiresAt != null && Date.now() >= current.maneuverExpiresAt)) return;
     // Coalesce a newer notification that arrived while the radio was busy.
     if (current.currentEtaAtMs == null) return;
-    return writeNavPacket(current.currentDirection, current.currentDistanceM, current.currentEtaAtMs, current.isUturn);
+    return writeNavPacket(current.currentDirection, current.currentDistanceM, current.currentEtaAtMs, current.isUturn, current.roundaboutExit);
   })
     .catch((error) => log.error(TAG, `${reason} write failed`, error))
     .finally(() => {

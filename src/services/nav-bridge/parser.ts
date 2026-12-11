@@ -8,6 +8,7 @@
  */
 
 import type { DirectionChar } from '@/ble/types';
+import { isSupportedRoundaboutExit, readRoundaboutExit } from '../../ble/nav-packet.ts';
 import { lookupIconHash } from './icon-hashes.ts';
 import { iconRecognizer } from './icon-recognizer.ts';
 import { normalizeDigits, readDistanceM, readClockEta } from './localized-values.ts';
@@ -23,6 +24,7 @@ export interface ParsedManeuver {
   observedAtMs?: number;
   dir: DirectionChar;
   isUturn: boolean;
+  roundaboutExit?: number;
   /** Sanitized instruction text. Never contains more than 2,048 characters. */
   instruction: string;
   distanceM: number;
@@ -67,6 +69,7 @@ const DIRECTION_RULES: readonly DirectionRule[] = [
   { pattern: /^(?:(?:make a )?u[\s.-]?turn\b|यू[\s-]?टर्न|યુ[\s-]?ટર્ન)/i, dir: 'U', uturn: true },
   { pattern: /^(?:(?:turn )?(?:sharp(?:ly)?|hard)[\s-]?left\b|तेज़ बाएँ|તીક્ષ્ણ ડાબે)/i, dir: 'p', uturn: false },
   { pattern: /^(?:(?:turn )?(?:sharp(?:ly)?|hard)[\s-]?right\b|तेज़ दाएँ|તીક્ષ્ણ જમણે)/i, dir: 'p', uturn: false },
+  { pattern: /^(?:(?:keep|bear) left at the fork|take the left fork)\b/i, dir: 'fork-left', uturn: false },
   { pattern: /^(?:(?:turn )?(?:slight(?:ly)?|bear|keep)[\s-]?(?:to the )?left\b|बाईं ओर रहें|ડાબી બાજુ રહો)/i, dir: 'v', uturn: false },
   { pattern: /^(?:(?:turn )?(?:slight(?:ly)?|bear|keep)[\s-]?(?:to the )?right\b|दाईं ओर रहें|જમણી બાજુ રહો)/i, dir: 'V', uturn: false },
   { pattern: /^(?:turn left\b|बाएँ मुड़|बाएं मुड़|ડાબે વળ)/i, dir: 'J', uturn: false },
@@ -170,11 +173,21 @@ export function decodeGoogleMapsNotification(
   const distanceM = distance ?? 0;
   const etaText = [notification.subText, notification.summaryText].map(cleanField).join(' · ');
   const etaAtMs = readClockEta(etaText, nowMs, notification.locale) ?? extractEtaAtMs(etaText, nowMs);
+  const roundaboutExits = new Set([title, text].map(field => readRoundaboutExit(
+    normalizeDigits(field === distanceField && distance !== null
+      ? field.replace(/^(?:in\s+)?[\p{Decimal_Number}.,\u066b\u066c'’\s]+[\p{L}\p{M}.]+\s*[,–—:-]?\s*/iu, '')
+      : field),
+  )).filter(exit => exit !== undefined));
+  const roundaboutExit = roundaboutExits.size === 1 ? [...roundaboutExits][0] : undefined;
+  const roundabout: NotificationParseResult | undefined = distance !== null && isSupportedRoundaboutExit(roundaboutExit)
+    ? { ok: true, maneuver: { dir: 'roundabout', roundaboutExit, isUturn: false, instruction, distanceM, etaAtMs, source: 'text', confidence: 'medium' } }
+    : undefined;
   const iconHash = cleanField(notification.iconHash).toLowerCase();
 
   if (iconHash) {
     const dir = lookupIconHash(iconHash);
     if (dir) {
+      if (roundaboutExits.size) return { ok: false, reason: 'unrecognized' };
       if (distance === null && dir !== 'B') return { ok: false, reason: 'missing-distance' };
       return {
         ok: true,
@@ -201,6 +214,7 @@ export function decodeGoogleMapsNotification(
     const recognition = matches[0] ?? recognitions[0] ?? {kind: 'invalid' as const, score: 0};
     if (recognition.kind !== 'matched') {
       const reason = recognition.kind === 'ambiguous' ? 'ambiguous-icon' : recognition.kind === 'unsupported' ? 'unsupported-icon' : 'unknown-icon';
+      if (roundabout && (recognition.kind === 'unsupported' || recognition.kind === 'unknown')) return roundabout;
       // Compatibility escape hatch for an unfamiliar Maps glyph: only an
       // explicit leading action, never street-name substrings or uncertainty.
       if (reason === 'unknown-icon' && distance !== null && recognition.kind === 'unknown') {
@@ -212,6 +226,7 @@ export function decodeGoogleMapsNotification(
       }
       return { ok: false, reason };
     }
+    if (roundaboutExits.size) return { ok: false, reason: 'unrecognized' };
     if (distance === null && recognition.dir !== 'B') return { ok: false, reason: 'missing-distance' };
     return { ok: true, maneuver: {
       dir: recognition.dir, isUturn: recognition.dir === 'U' || recognition.dir === 'u',
@@ -219,6 +234,7 @@ export function decodeGoogleMapsNotification(
     } };
   }
   if (!instruction) return { ok: false, reason: 'empty' };
+  if (roundaboutExits.size) return roundabout ?? { ok: false, reason: 'unrecognized' };
 
   const rules = [title, text].map(explicitDirection).filter((rule): rule is DirectionRule => Boolean(rule));
   if (new Set(rules.map(rule => rule.dir)).size > 1) return {ok:false,reason:'unrecognized'};

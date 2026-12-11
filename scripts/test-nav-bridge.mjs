@@ -18,6 +18,7 @@ assert.equal(maneuver({ title: 'In 170 m', text: 'Turn left onto MG Road' }).dir
 assert.equal(maneuver({ title: '200 m', text: 'Turn right towards Station Road' }).dir, 'G');
 assert.equal(maneuver({ title: 'In 50 m', text: 'Make a U-turn' }).dir, 'U');
 assert.equal(maneuver({ text: 'Keep left to stay on NH 48' }).dir, 'v');
+assert.equal(maneuver({ text: 'Keep left at the fork' }).dir, 'fork-left');
 assert.equal(maneuver({ text: 'Keep right at the fork' }).dir, 'V');
 assert.equal(maneuver({ text: 'Continue straight for 1 km' }).dir, 'I');
 assert.equal(maneuver({ text: 'बाएँ मुड़ें' }).dir, 'J');
@@ -55,6 +56,8 @@ assert.equal(extractDistanceM('૧,૨ km'), 1200);
 assert.equal(extractDistanceM('1,200 m'), 1200);
 
 assert.equal(decodeGoogleMapsNotification({text: 'At the roundabout take exit 3'}, NOW).ok, false);
+assert.equal(decodeGoogleMapsNotification({title:'30 m', text: 'At the roundabout take exit 4'}, NOW).ok, false);
+assert.equal(maneuver({ title: '30 m', text: 'At the roundabout, take the 2nd exit' }).roundaboutExit, 2);
 
 // A labelled icon takes priority over text, independent of instruction language.
 const { ICON_HASHES } = await import('../src/services/nav-bridge/icon-hashes.ts');

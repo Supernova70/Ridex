@@ -74,7 +74,7 @@ function similarity(a: Uint32Array, b: Uint32Array): number {
 const REFERENCE_DIRECTIONS: Readonly<Record<string,DirectionChar|null>> = Object.freeze({
   maneuver_straight:'I',maneuver_turn_normal_left:'J',maneuver_turn_normal_right:'G',
   maneuver_turn_sharp_left:'p',maneuver_turn_sharp_right:'p',maneuver_turn_slight_left:'v',maneuver_turn_slight_right:'V',
-  maneuver_u_turn_left:'U',maneuver_u_turn_right:'U',maneuver_keep_left:'v',maneuver_keep_right:'V',maneuver_fork_left:'v',maneuver_fork_right:'V',
+  maneuver_u_turn_left:'U',maneuver_u_turn_right:'U',maneuver_keep_left:'v',maneuver_keep_right:'V',maneuver_fork_left:'fork-left',maneuver_fork_right:'V',
   maneuver_off_ramp_normal_left:'J',maneuver_off_ramp_normal_right:'G',maneuver_on_ramp_normal_left:'J',maneuver_on_ramp_normal_right:'G',
   maneuver_merge:null,maneuver_merge_left:null,maneuver_merge_right:null,maneuver_destination:'B',maneuver_depart:'I',
   maneuver_roundabout_enter_ccw:null,maneuver_roundabout_enter_cw:null,

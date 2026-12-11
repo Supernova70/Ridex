@@ -105,7 +105,7 @@ export async function startRecorder(profile: RecorderProfile = 'navigation'): Pr
           if (activeStep) {
             const telemetry = useTelemetry.getState();
             const { dir, uturn } = directionForManeuver(activeStep.maneuver, dist);
-            telemetry.setManeuver(dir, dist, telemetry.currentEtaAtMs, uturn);
+            telemetry.setManeuver(dir, dist, telemetry.currentEtaAtMs, uturn, activeStep.roundaboutExit);
           }
 
           if (dist < AUTO_ADVANCE_THRESHOLD_M) {

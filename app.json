@@ -2,7 +2,7 @@
   "expo": {
     "name": "RideX Companion",
     "slug": "ridex-companion",
-    "version": "0.1.7",
+    "version": "0.1.8",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "backgroundColor": "#0e0c0a",
@@ -13,7 +13,7 @@
     },
     "android": {
       "package": "com.ridex.companion",
-      "versionCode": 8,
+      "versionCode": 9,
       "adaptiveIcon": {
         "backgroundColor": "#0e0c0a",
         "foregroundImage": "./assets/images/android-icon-foreground.png",

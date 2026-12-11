@@ -186,7 +186,7 @@ export function pushStepToTelemetry(step: RouteStep | undefined): void {
     : Math.max(0, step.duration);
   const etaAtMs = Date.now() + remainingDurationS * 1000;
   const { dir, uturn } = directionForManeuver(step.maneuver, distanceM);
-  useTelemetry.getState().setManeuver(dir, distanceM, etaAtMs, uturn);
+  useTelemetry.getState().setManeuver(dir, distanceM, etaAtMs, uturn, step.roundaboutExit);
 }
 
 export function getCurrentStep(): RouteStep | null {

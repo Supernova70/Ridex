@@ -165,6 +165,9 @@ dispatcher.api.dispatchManeuver({...maneuver,etaAtMs:undefined});
 assert.ok(telemetry.maneuverExpiresAt>=validity);
 dispatcher.api.dispatchManeuver({...maneuver,observedAtMs:Date.now()-80000});
 assert.ok(telemetry.maneuverExpiresAt<=Date.now()+10000,'Delayed delivery must not extend source validity');
+dispatcher.api.dispatchManeuver({...maneuver,dir:'roundabout',roundaboutExit:1});
+dispatcher.api.dispatchManeuver({...maneuver,dir:'roundabout',roundaboutExit:2});
+assert.deepEqual(updates.slice(-2).map(update=>update[4]), [1,2], 'A changed exit must reach telemetry');
 
 // Exercise the actual BLE loop with deferred writes, not a mocked dispatcher.
 let physicalWrites=0,releaseWrite;
@@ -182,10 +185,10 @@ link.isVirtual=false;assert.equal(send(),true);frame.hasManeuver=false;
 await flush();assert.equal(physicalWrites,0,'Suspend before microtask prevents queued write');
 frame.hasManeuver=true;assert.equal(send(),true);await flush();assert.equal(physicalWrites,1);
 assert.equal(send(),false,'Only one write may be in flight');
-frame.currentDirection='G';frame.currentDistanceM=50;
+frame.currentDirection='roundabout';frame.currentDistanceM=50;frame.roundaboutExit=2;
 releaseWrite();await flush();
 radio.api.startNavLoop();radio.fire();await flush();
-assert.equal(radioFrames.at(-1)[0],'G');assert.equal(radioFrames.at(-1)[1],50);
+assert.deepEqual(radioFrames.at(-1),['roundabout',50,120000,false,2]);
 releaseWrite();await flush();
 frame.maneuverExpiresAt=Date.now()-1;assert.equal(send(),false,'Expired guidance cannot replay on reconnect');
 frame.maneuverExpiresAt=Date.now()+90000;frame.currentEtaAtMs=null;
