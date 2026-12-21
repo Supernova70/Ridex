@@ -1,7 +1,7 @@
 {
   "name": "ridex-companion",
   "main": "expo-router/entry",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "dependencies": {
     "@expo-google-fonts/geist-mono": "^0.4.2",
     "@expo-google-fonts/inter": "^0.4.2",
@@ -56,7 +56,7 @@
     "test:nav-bridge": "node --experimental-strip-types --experimental-transform-types scripts/test-nav-bridge.mjs",
     "test:updater": "node --experimental-strip-types --experimental-transform-types scripts/test-updater.mjs",
     "test:updater-flow": "node --experimental-strip-types scripts/test-updater-flow.mjs",
-    "postinstall": "node scripts/apply-notification-patch.mjs",
+    "postinstall": "node scripts/apply-notification-patch.mjs && node scripts/apply-map-privacy.mjs",
     "test:nav-icons": "node --experimental-strip-types --experimental-transform-types scripts/test-nav-icons.mjs",
     "test:nav-lifecycle": "node scripts/test-nav-lifecycle.mjs",
     "test:ride-recording": "node scripts/test-ride-recording.mjs"

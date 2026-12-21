@@ -21,21 +21,58 @@ import {
 } from '@/components/ride/NavSheet';
 import { extractLngLat } from '@/lib/geojson';
 import { log } from '@/lib/log';
-import { reverseGeocode } from '@/services/geocoding';
+import { reverseGeocode, roadAtPin } from '@/services/geocoding';
+import { usePlanner } from '@/state/planner';
 import {
   getNotificationPermissionStatus,
   isNativeBridgeAvailable,
 } from '@/services/nav-bridge/listener';
+import { validPoint } from '@/services/place-ranking';
 import { startRecordOnly, stopRecordOnly } from '@/services/record-only';
 import { useGoogleBridgeSetup } from '@/state/google-bridge-setup';
 import { useNavigation } from '@/state/navigation';
 import { useNavSource } from '@/state/nav-source';
 import { useRide } from '@/state/ride';
-import { useSettingsStore } from '@/state/settings';
 import { useTelemetry } from '@/state/telemetry';
 import { colors, fonts, radius, spacing } from '@/theme';
 
 type PermState = 'checking' | 'denied' | 'granted';
+
+function PinActions({ pin }: { pin: { lat: number; lon: number; name: string } }) {
+  const [road, setRoad] = useState<Awaited<ReturnType<typeof roadAtPin>>>();
+  const [status, setStatus] = useState('');
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+  async function check() {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setStatus('Checking nearby road…');
+    const result = await roadAtPin(pin, controller.signal);
+    if (controller.signal.aborted) return;
+    request.current = null;
+    setRoad(result);
+    setStatus(result ? `Ola road · ${result.metres} m away · ${result.speed ? result.speed + ' km/h reported' : 'limit unknown'}. Follow posted signs.`
+      : 'Nearby road data unavailable.');
+  }
+  return <>
+    {!!status && <Text accessibilityLiveRegion="polite" style={styles.tapCoords}>{status}</Text>}
+    <View style={styles.pinTools}>
+      <Pressable accessibilityRole="button" style={styles.pinTool} onPress={() => {
+        const error = usePlanner.getState().add({ lat: pin.lat, lon: pin.lon, name: pin.name, displayName: pin.name });
+        if (error) return Alert.alert('Plan stops', error);
+        useNavigation.getState().reset();
+        router.push('/planner');
+      }}><Text style={styles.modeControlText}>Add to plan</Text></Pressable>
+      {road ? road.metres > 0 && <Pressable accessibilityRole="button" style={styles.pinTool}
+        onPress={() => useNavigation.getState().setDestination({ ...road.road, pendingPin: true, name: 'Road near ' + pin.name })}>
+        <Text style={styles.modeControlText}>Move pin to road</Text>
+      </Pressable> : <Pressable accessibilityRole="button" style={styles.pinTool} onPress={check}>
+        <Text style={styles.modeControlText}>Check road &amp; limit</Text>
+      </Pressable>}
+    </View>
+  </>;
+}
 
 export default function RideScreen() {
   const insets = useSafeAreaInsets();
@@ -50,35 +87,21 @@ export default function RideScreen() {
   const [permState, setPermState] = useState<PermState>('checking');
   const [isCentered, setIsCentered] = useState(true);
   const [pinDropMode, setPinDropMode] = useState(false);
-  const [tapPoint, setTapPoint] = useState<{ lat: number; lon: number } | null>(null);
-  const [tapAddress, setTapAddress] = useState<string | null>(null);
-  const [originLoc, setOriginLoc] = useState<{ lat: number; lon: number } | null>(null);
-
   // GPS speed comes from telemetry store (updated by ride-recorder.ts)
   const gpsSpeed = useTelemetry((s) => Math.round(s.currentSpeedKmh));
-
-  // Map style URL — built from user-entered Protomaps key
-  const protomapsKey = useSettingsStore((s) => s.protomapsApiKey);
-  const mapStyleUrl = useMemo(() => {
-    if (protomapsKey) {
-      return `https://api.protomaps.com/styles/v4/dark/en.json?key=${protomapsKey}`;
-    }
-    // Fallback: OpenFreeMap dark (free, no key needed)
-    return 'https://tiles.openfreemap.org/styles/dark';
-  }, [protomapsKey]);
 
   const navStatus = useNavigation((s) => s.status);
   const destination = useNavigation((s) => s.destination);
   const setDestination = useNavigation((s) => s.setDestination);
-  const loadRoute = useNavigation((s) => s.loadRoute);
+  const tapPoint = destination?.pendingPin ? destination : null;
   const reset = useNavigation((s) => s.reset);
   const isPinDropSentinel = destination?.name === '__PIN_DROP__';
   const cameraPadding = useMemo(() => {
     const top = topOverlayHeight + 16;
-    const bottom = (navStatus === 'preview' || navStatus === 'active') ? bottomOverlayHeight + 32 : 32;
+    const bottom = destination && !isPinDropSentinel ? bottomOverlayHeight + 32 : 32;
     const scale = mapHeight > 0 ? Math.min(1, Math.max(0, mapHeight - 160) / (top + bottom)) : 1;
     return { top: Math.round(top * scale), bottom: Math.round(bottom * scale), left: 32, right: 32 };
-  }, [topOverlayHeight, bottomOverlayHeight, mapHeight, navStatus]);
+  }, [topOverlayHeight, bottomOverlayHeight, mapHeight, destination, isPinDropSentinel]);
 
   // nav-source must be read here — hooks cannot be called after a conditional return
   const navMode = useNavSource((s) => s.mode);
@@ -122,44 +145,24 @@ export default function RideScreen() {
     return () => { cancelled = true; subscription.remove(); };
   }, []);
 
-  // Origin marker location — read ONCE when a route is shown instead of
-  // continuously watching GPS. A permanent watchPositionAsync here kept the
-  // GPS radio hot for the whole app lifetime (even while idle on other tabs),
-  // which was one of the biggest battery drains. The ride recorder owns the
-  // continuous subscription while a ride is actually running.
-  useEffect(() => {
-    if (permState !== 'granted') return;
-    if (navStatus !== 'preview' && navStatus !== 'active') return;
-
-    let cancelled = false;
-    (async () => {
-      try {
-        // Cached fix first (free), fall back to a single low-power fix.
-        const loc =
-          (await Location.getLastKnownPositionAsync()) ??
-          (await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Low }));
-        if (cancelled) return;
-        setOriginLoc({ lat: loc.coords.latitude, lon: loc.coords.longitude });
-      } catch (e) {
-        log.warn('RideScreen', 'Failed to read current location', e);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [permState, navStatus]);
-
   // Detect __PIN_DROP__ sentinel from search screen
   useEffect(() => {
     if (!isPinDropSentinel) return;
     queueMicrotask(() => {
+      if (useNavigation.getState().destination !== destination) return;
       setPinDropMode(true);
       reset();
     });
-  }, [isPinDropSentinel, reset]);
+  }, [isPinDropSentinel, destination, reset]);
 
-  const recenter = useCallback(() => setIsCentered(true), []);
+  const recenter = useCallback(() => {
+    setIsCentered(true);
+    if (destination && !isPinDropSentinel && navStatus !== 'active') {
+      cameraRef.current?.jumpTo({
+        center: [destination.lon, destination.lat], zoom: 16, padding: cameraPadding,
+      });
+    }
+  }, [destination, isPinDropSentinel, navStatus, cameraPadding]);
 
   const openSearch = useCallback(() => router.push('/search'), []);
 
@@ -167,42 +170,26 @@ export default function RideScreen() {
   const handleMapLongPress = useCallback(
     async (event: any) => {
       const coords = extractLngLat(event);
-      if (!coords) return;
+      if (!coords || !validPoint(coords)) return;
       const { lon, lat } = coords;
-      if (lat == null || lon == null) return;
+      if (useNavigation.getState().status === 'active') return;
 
-      const coordFallback = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
-      setTapPoint({ lat, lon });
-      setTapAddress(null); // reset address while loading
+      // Wait for confirmation before starting GPS or requesting a route.
+      const pin = { name: `${lat.toFixed(5)}, ${lon.toFixed(5)}`, lat, lon, pendingPin: true };
       setPinDropMode(false);
-      setDestination({ name: coordFallback, lat, lon }); // set coords immediately
-
-      // Fetch real address in background (OLA reverse geocode)
-      try {
-        const addr = await reverseGeocode(lat, lon);
-        if (addr) {
-          setTapAddress(addr);
-          setDestination({ name: addr, lat, lon }); // upgrade to real address
-        }
-      } catch (e) {
-        // keep coordinate fallback — never crash
-        log.warn('RideScreen', 'Reverse geocode failed, keeping coordinates', e);
+      setDestination(pin);
+      const address = await reverseGeocode(lat, lon).catch(() => '');
+      if (address && address !== '__PIN_DROP__' && useNavigation.getState().destination === pin) {
+        setDestination({ ...pin, name: address });
       }
     },
     [setDestination],
   );
 
-  // Confirm tap-dropped pin → load route
-  const handleConfirmTap = useCallback(async () => {
-    if (!tapPoint) return;
-    try {
-      const loc = await Location.getCurrentPositionAsync({});
-      await loadRoute(loc.coords.latitude, loc.coords.longitude);
-      setTapPoint(null);
-    } catch (e) {
-      log.warn('RideScreen', 'Failed to get location for route', e);
-    }
-  }, [tapPoint, loadRoute]);
+  const handleConfirmTap = useCallback(() => {
+    const pin = useNavigation.getState().destination;
+    if (pin?.pendingPin) setDestination({ name: pin.name, lat: pin.lat, lon: pin.lon });
+  }, [setDestination]);
 
   const handleRegionWillChange = useCallback((event: NativeSyntheticEvent<ViewStateChangeEvent>) => {
     if (event.nativeEvent.userInteraction) setIsCentered(false);
@@ -300,7 +287,7 @@ export default function RideScreen() {
 
   const isNavActive = navStatus === 'active';
   const showSearchBar =
-    navStatus === 'idle' || navStatus === 'loading' || navStatus === 'preview';
+    navStatus === 'idle' || navStatus === 'loading' || navStatus === 'preview' || navStatus === 'error';
 
   // ── Google Maps bridge mode ─────────────────────────────────────────────────
   if (navMode === 'google-maps') {
@@ -355,14 +342,11 @@ export default function RideScreen() {
     <View style={styles.screen} onLayout={measureMap}>
       <RideMap
         cameraRef={cameraRef}
-        mapStyleUrl={mapStyleUrl}
         cameraPadding={cameraPadding}
         isNavActive={isNavActive}
         isCentered={isCentered}
-        navIdle={navStatus === 'idle'}
+        navIdle={navStatus === 'idle' && !destination}
         focused={isFocused}
-        originLat={originLoc?.lat ?? null}
-        originLon={originLoc?.lon ?? null}
         onLongPress={handleMapLongPress}
         onRegionWillChange={handleRegionWillChange}
       />
@@ -406,6 +390,12 @@ export default function RideScreen() {
               <Text style={styles.speedValue}>{gpsSpeed}</Text>
               <Text style={styles.speedUnit}>km/h</Text>
             </View>
+            {showSearchBar && navMode === 'ola' && !tapPoint && (
+              <Pressable accessibilityRole="button" onPress={() => router.push('/planner')}
+                style={[styles.modeControl, { marginHorizontal: 0, paddingHorizontal: 8, flexShrink: 1 }]}>
+                <Text style={styles.modeControlText}>Plan stops</Text>
+              </Pressable>
+            )}
             <Pressable
               accessibilityLabel="Recenter map"
               accessibilityRole="button"
@@ -423,13 +413,13 @@ export default function RideScreen() {
 
           {/* Pin drop hint */}
           <View style={styles.hintArea} pointerEvents="none">
-            <PinDropHint visible={pinDropMode} />
+            <PinDropHint visible={pinDropMode && !destination} />
           </View>
         </View>
 
         {/* Tap confirmation card (for long-press drops) */}
         {tapPoint && navStatus === 'idle' && (
-          <View pointerEvents="auto" style={styles.tapCard}>
+          <View pointerEvents="auto" onLayout={measureBottom} style={styles.tapCard}>
             <View style={styles.tapHeader}>
               <View style={styles.tapIconBox}>
                 <MaterialCommunityIcons color={colors.primary} name="map-marker-plus" size={18} />
@@ -437,22 +427,19 @@ export default function RideScreen() {
               <View style={styles.tapTextCol}>
                 <Text style={styles.tapTitle}>Set destination here?</Text>
                 <Text style={styles.tapCoords}>
-                  {tapAddress ?? `${tapPoint.lat.toFixed(5)}, ${tapPoint.lon.toFixed(5)}`}
+                  {tapPoint.name}
                 </Text>
               </View>
             </View>
             <View style={styles.tapActions}>
+              {navMode === 'ola' && <PinActions key={tapPoint.lat + ',' + tapPoint.lon} pin={tapPoint} />}
               <PrimaryButton
                 label="Get Route"
                 onPress={handleConfirmTap}
                 icon="solar:route-bold"
               />
               <Pressable
-                onPress={() => {
-                  setTapPoint(null);
-                  setTapAddress(null);
-                  reset();
-                }}
+                onPress={reset}
                 style={styles.tapCancel}
               >
                 <Text style={styles.tapCancelText}>Cancel</Text>
@@ -472,6 +459,8 @@ export default function RideScreen() {
 }
 
 const styles = StyleSheet.create({
+  pinTools: { flexDirection: 'row', justifyContent: 'space-around', flexWrap: 'wrap' },
+  pinTool: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 6 },
   modeControl: {
     alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center',
     minHeight: 48, gap: spacing.sm, marginHorizontal: spacing.md,
@@ -644,7 +633,7 @@ const styles = StyleSheet.create({
 
   // Tap drop card
   tapCard: {
-    marginTop: spacing.sm,
+    position: 'absolute', bottom: spacing.md, left: 0, right: 0,
     marginHorizontal: spacing.md,
     backgroundColor: colors.surfaceContainer,
     borderWidth: 1,

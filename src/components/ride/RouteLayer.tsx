@@ -1,8 +1,9 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { useCallback, useEffect, useMemo } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { useEffect, useMemo } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 import { GeoJSONSource, Layer, Marker, type CameraRef } from '@maplibre/maplibre-react-native';
 
+import { trafficLegend } from '@/components/ride/traffic-legend';
 import { routeBounds, toGeoJSONFeature } from '@/lib/geojson';
 import { useNavigation } from '@/state/navigation';
 import { colors } from '@/theme';
@@ -14,13 +15,11 @@ const SELECTED_ROUTE_LINE_STYLE = { lineColor: colors.primary, lineWidth: 5, lin
 export default function RouteLayer({
   cameraRef,
   cameraPadding,
-  originLat,
-  originLon,
+  ready,
 }: {
   cameraRef: React.RefObject<CameraRef | null>;
   cameraPadding: { top: number; bottom: number; left: number; right: number };
-  originLat: number | null;
-  originLon: number | null;
+  ready: boolean;
 }) {
   const routes = useNavigation((s) => s.routes);
   const selectedRouteIndex = useNavigation((s) => s.selectedRouteIndex);
@@ -34,28 +33,41 @@ export default function RouteLayer({
 
   const selectedRouteShape = routeShapes[selectedRouteIndex] ?? null;
   const selectedRoute = routes[selectedRouteIndex] ?? null;
-  const fitBounds = useCallback(() => {
-    if (!selectedRoute?.coordinates.length) return;
-    const { sw, ne } = routeBounds(selectedRoute.coordinates);
-    cameraRef.current?.fitBounds([sw[0], sw[1], ne[0], ne[1]], { padding: cameraPadding });
-  }, [cameraRef, selectedRoute, cameraPadding]);
-
-  const shouldFitCamera =
-    routes.length > 0 && status === 'preview';
+  // A snapshot at planning time, never presented as live guidance.
+  const trafficShape = useMemo<GeoJSON.FeatureCollection | null>(() => {
+    if (status !== 'preview' || !selectedRoute?.traffic?.length) return null;
+    return {
+      type: 'FeatureCollection',
+      features: selectedRoute.traffic.map(({ start, end, level }) => ({
+        ...toGeoJSONFeature(selectedRoute.coordinates.slice(start, end + 1)),
+        properties: { color: trafficLegend[level].color },
+      })),
+    };
+  }, [status, selectedRoute]);
+  const destPin = destination?.name === '__PIN_DROP__' ? null : destination;
+  const showRoute = status === 'preview' || status === 'active';
+  const start = selectedRoute?.coordinates[0];
 
   useEffect(() => {
-    if (!shouldFitCamera) return;
-    fitBounds();
-  }, [fitBounds, shouldFitCamera]);
+    if (!ready || !destPin || status === 'active' || status === 'arrived') return;
+    if (status === 'preview' && selectedRoute?.coordinates.length) {
+      // Roads can end short of the selected POI. Fit both without snapping the pin.
+      const via = destPin.waypoints?.map(({ lat, lon }): [number, number] => [lat, lon]) ?? [];
+      const { sw, ne } = routeBounds([...selectedRoute.coordinates, ...via, [destPin.lat, destPin.lon]]);
+      cameraRef.current?.fitBounds([...sw, ...ne], { padding: cameraPadding });
+    } else {
+      cameraRef.current?.jumpTo({
+        center: [destPin.lon, destPin.lat], zoom: 16, padding: cameraPadding,
+      });
+    }
+  }, [ready, cameraRef, cameraPadding, destPin, selectedRoute, status]);
 
-  if (!routes.length || (status !== 'preview' && status !== 'active')) return null;
-
-  const destPin = destination && destination.lat !== 0 ? destination : null;
+  if (!destPin || status === 'arrived') return null;
 
   return (
     <>
       {/* Alt route lines — rendered first (under selected) */}
-      {routeShapes.map((shape, i) => {
+      {showRoute && routeShapes.map((shape, i) => {
         if (i === selectedRouteIndex) return null;
         return (
           <GeoJSONSource key={`alt-${i}`} id={`altRoute${i}`} data={shape}>
@@ -69,7 +81,7 @@ export default function RouteLayer({
       })}
 
       {/* Selected route — glow + solid line */}
-      {selectedRouteShape && (
+      {showRoute && selectedRouteShape && (
         <GeoJSONSource id="routeSource" data={selectedRouteShape}>
           <Layer
             id="routeGlow"
@@ -84,15 +96,32 @@ export default function RouteLayer({
         </GeoJSONSource>
       )}
 
+      {trafficShape && (
+        <GeoJSONSource id="routeTrafficSource" data={trafficShape}>
+          <Layer
+            id="routeTraffic"
+            type="line"
+            style={{ lineColor: ['get', 'color'], lineWidth: 6, lineCap: 'round', lineJoin: 'round' }}
+          />
+        </GeoJSONSource>
+      )}
+
       {/* Origin marker (start dot) */}
-      {originLat !== null && originLon !== null && (
-        <Marker lngLat={[originLon, originLat]} anchor="center">
+      {showRoute && start && (
+        <Marker lngLat={[start[1], start[0]]} anchor="center">
           <View style={markerStyles.originOuter}>
             <View style={markerStyles.originInner} />
           </View>
         </Marker>
       )}
 
+      {showRoute && destPin.waypoints?.map((stop, i) => (
+        <Marker key={i} lngLat={[stop.lon, stop.lat]} anchor="center">
+          <View style={markerStyles.via} accessibilityLabel={stop.name}>
+            <Text style={markerStyles.number}>{i + 1}</Text>
+          </View>
+        </Marker>
+      ))}
       {/* Destination marker (end pin) */}
       {destPin && (
         <Marker lngLat={[destPin.lon, destPin.lat]} anchor="bottom">
@@ -106,6 +135,9 @@ export default function RouteLayer({
 }
 
 const markerStyles = StyleSheet.create({
+  via: { width: 28, height: 28, borderRadius: 14, backgroundColor: colors.background,
+    alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: colors.primary },
+  number: { color: colors.onSurface, fontWeight: '700' },
   originOuter: {
     width: 20,
     height: 20,

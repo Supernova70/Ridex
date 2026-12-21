@@ -2,17 +2,21 @@ import { create } from 'zustand';
 
 import { directionForManeuver } from '@/ble/nav-packet';
 import { log } from '@/lib/log';
-import { fetchRoutes, type PlannedRoute, type RouteStep } from '@/services/routing';
+import { validPoint } from '@/services/place-ranking';
+import { fetchRoutes, fetchStopRoute, type PlannedRoute, type RouteStep } from '@/services/routing';
 import { useTelemetry } from '@/state/telemetry';
 
 const TAG = 'NavStore';
 
 let loadRouteSeq = 0;
+let stopRequest: AbortController | undefined;
 
 export type NavStatus = 'idle' | 'loading' | 'preview' | 'active' | 'arrived' | 'error';
 
 interface Destination {
+  waypoints?: { name: string; lat: number; lon: number }[];
   name: string;
+  pendingPin?: boolean;
   lat: number;
   lon: number;
 }
@@ -53,6 +57,9 @@ export const useNavigation = create<NavigationState>((set, get) => ({
   sessionReady: false,
 
   setDestination: (dest: Destination) => {
+    if (dest.name !== '__PIN_DROP__' && !validPoint(dest)) return;
+    if (dest.waypoints && (dest.waypoints.length > 4 || !dest.waypoints.every(validPoint))) return;
+    stopRequest?.abort();
     loadRouteSeq++;
     set({
       destination: dest,
@@ -64,21 +71,39 @@ export const useNavigation = create<NavigationState>((set, get) => ({
       errorMessage: null,
       sessionReady: false,
     });
-    log.info(TAG, 'Destination set:', dest.name);
+    log.info(TAG, 'Destination set');
   },
 
   loadRoute: async (fromLat: number, fromLon: number) => {
     const { destination } = get();
-    if (!destination) {
+    if (!destination || destination.pendingPin || destination.name === '__PIN_DROP__') {
       log.warn(TAG, 'loadRoute called with no destination');
       return;
     }
 
+    if (!validPoint({ lat: fromLat, lon: fromLon })) {
+      set({ status: 'error', errorMessage: 'No valid starting location.' });
+      return;
+    }
     const seq = ++loadRouteSeq;
     set({ status: 'loading', errorMessage: null, routes: [], route: null });
-    log.info(TAG, 'Fetching routes to', destination.name);
+    log.info(TAG, 'Fetching routes');
 
-    const routes = await fetchRoutes(fromLat, fromLon, destination.lat, destination.lon);
+    let routes: PlannedRoute[];
+    try {
+      if (destination.waypoints?.length) {
+        stopRequest?.abort();
+        stopRequest = new AbortController();
+        routes = [await fetchStopRoute({ lat: fromLat, lon: fromLon },
+          [...destination.waypoints, destination], stopRequest.signal)];
+      } else {
+        routes = await fetchRoutes(fromLat, fromLon, destination.lat, destination.lon);
+      }
+    } catch (error) {
+      if (seq === loadRouteSeq) set({ status: 'error', errorMessage:
+        error instanceof Error ? error.message : 'Could not plan this route.' });
+      return;
+    }
 
     if (seq !== loadRouteSeq) return;
 
@@ -121,6 +146,7 @@ export const useNavigation = create<NavigationState>((set, get) => ({
   },
 
   stopNavigation: () => {
+    stopRequest?.abort();
     loadRouteSeq++;
     set({
       status: 'idle',
@@ -160,6 +186,7 @@ export const useNavigation = create<NavigationState>((set, get) => ({
   clearError: () => set({ errorMessage: null }),
 
   reset: () => {
+    stopRequest?.abort();
     loadRouteSeq++;
     set({
       status: 'idle',

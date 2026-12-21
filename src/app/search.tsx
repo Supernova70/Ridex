@@ -1,5 +1,6 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { router } from 'expo-router';
+import * as Location from 'expo-location';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
@@ -20,7 +21,8 @@ import Icon from '@/components/Icon';
 import PrimaryButton from '@/components/PrimaryButton';
 import SectionLabel from '@/components/SectionLabel';
 import { log } from '@/lib/log';
-import { searchPlaces, type GeocodingResult } from '@/services/geocoding';
+import type { Candidate, Point } from '@/services/place-ranking';
+import { freshOrigin, nearbyCategories, resolvePlace, searchPlaces, type Fix } from '@/services/geocoding';
 import {
   getSearchHistory,
   getSavedPlaces,
@@ -30,6 +32,7 @@ import {
 } from '@/services/storage';
 import { useNavigation } from '@/state/navigation';
 import { useNavSource } from '@/state/nav-source';
+import { usePlanner } from '@/state/planner';
 import { colors, fonts, radius, spacing } from '@/theme';
 
 const TAG = 'Search';
@@ -108,11 +111,15 @@ function savedPlaceIcon(place: SavedPlace): string {
 
 export default function SearchScreen() {
   const [query, setQuery] = useState('');
-  const [searchError, setSearchError] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const [biased, setBiased] = useState(false);
+  const [source, setSource] = useState<'autocomplete' | 'textsearch' | 'photon' | 'nearbysearch'>('autocomplete');
+  const fix = useRef<Fix | undefined>(undefined);
+  const lastQuery = useRef('');
   const [openError, setOpenError] = useState(false);
   const requestRef = useRef<AbortController | null>(null);
   const selecting = useRef(false);
-  const [results, setResults] = useState<GeocodingResult[]>([]);
+  const [results, setResults] = useState<Candidate[]>([]);
   const [loading, setLoading] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>([]);
@@ -125,6 +132,7 @@ export default function SearchScreen() {
 
   // Check nav mode — if Google Maps bridge, open Google Maps instead of in-app routing
   const navMode = useNavSource((s) => s.mode);
+  const picking = useLocalSearchParams<{ pickStop?: string }>().pickStop === '1' && navMode === 'ola';
 
   // Load history + saved places on mount
   useEffect(() => {
@@ -135,8 +143,8 @@ export default function SearchScreen() {
         if (cancelled) return;
         setHistory(hist);
         setSavedPlaces(saved);
-      } catch (e) {
-        log.error(TAG, 'Failed to load search history / saved places', e);
+      } catch {
+        log.error(TAG, 'Failed to load search history / saved places');
       }
     })();
     return () => {
@@ -154,55 +162,127 @@ export default function SearchScreen() {
     return () => clearTimeout(timer);
   }, []);
 
-  // Debounced search
-  const handleChange = useCallback((text: string) => {
-    const seq = ++searchSeqRef.current;
-    requestRef.current?.abort();
-    setSearchError(false);
-    setOpenError(false);
-    setQuery(text);
-    setResults([]);
-    setLoading(text.trim().length >= 2);
+  const cancel = useCallback(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
-    if (text.trim().length < 2) {
+    searchSeqRef.current++;
+    requestRef.current?.abort();
+    selecting.current = false;
+  }, []);
+
+  useFocusEffect(useCallback(() => {
+    let active = true;
+    const accept = (position: Location.LocationObject | null) => {
+      if (!active || !position) return false;
+      const { latitude: lat, longitude: lon, accuracy } = position.coords;
+      const sample = { lat, lon, accuracy, timestamp: position.timestamp };
+      if (!freshOrigin(sample)) return false;
+      fix.current = sample;
+      return true;
+    };
+    const deadline = setTimeout(() => { active = false; }, 5000);
+    void (async () => {
+      if (!(await Location.getForegroundPermissionsAsync()).granted || !active) return;
+      const recent = await Location.getLastKnownPositionAsync({ maxAge: 300000, requiredAccuracy: 1000 });
+      if (!accept(recent) && active) {
+        accept(await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Low, mayShowUserSettingsDialog: false,
+        }));
+      }
+    })().catch(() => { /* Search remains available without a fix. */ });
+    return () => {
+      active = false;
+      clearTimeout(deadline);
+      fix.current = undefined;
+      cancel();
+    };
+  }, [cancel]));
+
+  const runSearch = (
+    text: string, endpoint: typeof source = 'autocomplete', immediate = false,
+  ) => {
+    setQuery(text);
+    const q = text.trim();
+    if (!immediate && lastQuery.current === q) return;
+    lastQuery.current = q;
+    cancel();
+    const seq = searchSeqRef.current;
+    setSearchError('');
+    setOpenError(false);
+    if (endpoint !== 'textsearch') {
       setResults([]);
-      return;
+      setSource(endpoint);
     }
+    setLoading(q.length >= 2);
+    if (q.length < 2) return;
 
     debounceRef.current = setTimeout(async () => {
-      setLoading(true);
+      const request = new AbortController();
+      requestRef.current = request;
       try {
-        const request = new AbortController();
-        requestRef.current = request;
-        const places = await searchPlaces(text.trim(), request.signal);
+        const permitted = endpoint !== 'photon' &&
+          await Location.getForegroundPermissionsAsync().then(p => p.granted, () => false);
         if (seq !== searchSeqRef.current) return;
-        setResults(places);
-        setLoading(false);
-      } catch (e) {
-        if (seq === searchSeqRef.current) {
-          log.error(TAG, 'searchPlaces failed', e);
-          setSearchError(true);
-          setResults([]);
-          setLoading(false);
+        if (!permitted && endpoint !== 'photon') fix.current = undefined;
+        if (permitted && endpoint === 'nearbysearch' && !freshOrigin(fix.current)) {
+          const last = await Location.getLastKnownPositionAsync({ maxAge: 300000, requiredAccuracy: 1000 }).catch(() => null);
+          if (seq !== searchSeqRef.current) return;
+          if (last) fix.current = { lat: last.coords.latitude, lon: last.coords.longitude,
+            accuracy: last.coords.accuracy, timestamp: last.timestamp };
         }
+        const sample = permitted ? fix.current : undefined;
+        const places = await searchPlaces(q, request.signal, endpoint, sample, results);
+        if (seq !== searchSeqRef.current) return;
+        setBiased(!!freshOrigin(sample));
+        setSource(endpoint);
+        setResults(places);
+      } catch (error) {
+        if (seq === searchSeqRef.current) setSearchError((error as Error).message);
+      } finally {
+        if (seq === searchSeqRef.current) setLoading(false);
       }
-    }, 400); // slightly faster than before
-  }, []);
-
-  useEffect(() => () => {
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    searchSeqRef.current += 1;
-    requestRef.current?.abort();
-  }, []);
+    }, immediate ? 0 : 400);
+  };
+  const handleChange = (text: string) => runSearch(text);
 
   const handleSelect = useCallback(
-    async (place: { name: string; displayName: string; lat: number; lon: number }) => {
-      if (selecting.current) return;
+    async (item: Pick<Candidate, 'name' | 'displayName' | 'point' | 'providerId'>) => {
+      if (selecting.current || item.name === '__PIN_DROP__') return;
+      cancel();
       selecting.current = true;
+      const request = new AbortController();
+      requestRef.current = request;
       setOpenError(false);
+      setSearchError('');
+      setLoading(true);
       Keyboard.dismiss();
-      // Always save to history regardless of nav mode
-      pushSearchHistory(place).catch((e) => log.error(TAG, 'pushSearchHistory failed', e));
+      let point: Point;
+      try {
+        point = await resolvePlace(item, request.signal);
+      } catch (error) {
+        if (request.signal.aborted) return;
+        selecting.current = false;
+        setLoading(false);
+        setSearchError((error as Error).message);
+        return;
+      }
+      if (request.signal.aborted) return;
+      setLoading(false);
+      const place = { name: item.name, displayName: item.displayName, ...point };
+      if (picking) {
+        const error = usePlanner.getState().add(place);
+        if (error) {
+          selecting.current = false;
+          setSearchError(error);
+          return;
+        }
+        if (router.canGoBack()) router.back();
+        else router.replace('/planner');
+        return;
+      }
+      // Only refresh existing local entries. Keep provider results transient.
+      if (!('id' in item)) {
+        pushSearchHistory(place).catch(() => log.error(TAG, 'History update failed'));
+      }
 
       if (navMode === 'google-maps') {
         // Open Google Maps in navigation mode directly to this coordinate
@@ -214,18 +294,22 @@ export default function SearchScreen() {
 
         try {
           const canOpen = Platform.OS === 'android' && (await Linking.canOpenURL(navUrl));
+          if (request.signal.aborted) return;
           await Linking.openURL(canOpen ? navUrl : fallbackUrl);
-        } catch (e) {
+        } catch {
+          if (request.signal.aborted) return;
           // Last resort: universal web link
-          log.error(TAG, 'Google Maps intent failed, trying web fallback', e);
+          log.error(TAG, 'Google Maps intent failed, trying web fallback');
           try { await Linking.openURL(fallbackUrl); }
-          catch (fallbackError) {
-            log.error(TAG, 'Google Maps web fallback failed', fallbackError);
+          catch {
+            if (request.signal.aborted) return;
+            log.error(TAG, 'Google Maps web fallback failed');
             selecting.current = false;
             setOpenError(true);
             return;
           }
         }
+        if (request.signal.aborted) return;
         selecting.current = false;
         router.dismissTo('/(tabs)/ride');
         return;
@@ -235,22 +319,28 @@ export default function SearchScreen() {
       setDestination({ name: place.name, lat: place.lat, lon: place.lon });
       router.dismissTo('/(tabs)/ride');
     },
-    [setDestination, navMode],
+    [setDestination, navMode, cancel, picking],
   );
 
   const handleClose = useCallback(() => {
+    cancel();
     Keyboard.dismiss();
     if (router.canGoBack()) router.back();
     else router.replace('/(tabs)');
-  }, []);
+  }, [cancel]);
 
   const handleDropPin = useCallback(() => {
+    cancel();
     Keyboard.dismiss();
     setDestination({ name: '__PIN_DROP__', lat: 0, lon: 0 });
     router.dismissTo('/(tabs)/ride');
-  }, [setDestination]);
+  }, [setDestination, cancel]);
 
   const isSearching = query.trim().length >= 2;
+
+  const photon = source === 'photon';
+  const weak = results[0]?.weak;
+  const more = () => runSearch(query, 'textsearch', true);
 
   return (
     <KeyboardAvoidingView
@@ -264,7 +354,7 @@ export default function SearchScreen() {
           <View style={styles.header}>
             <View style={styles.headerText}>
               <SectionLabel>{'01 / DESTINATION'}</SectionLabel>
-              <Text style={styles.screenTitle}>Where to?</Text>
+              <Text style={styles.screenTitle}>{picking ? 'Add a stop' : 'Where to?'}</Text>
             </View>
             <Pressable
               accessibilityLabel="Close"
@@ -289,6 +379,9 @@ export default function SearchScreen() {
               placeholder="Search a destination"
               placeholderTextColor={colors.onSurfaceMuted}
               returnKeyType="search"
+              onSubmitEditing={() => {
+                if (isSearching && !loading && !searchError && source === 'autocomplete') more();
+              }}
               selectionColor={colors.primary}
               style={styles.input}
               value={query}
@@ -326,23 +419,44 @@ export default function SearchScreen() {
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
+          <Text style={styles.emptyHint}>
+            Ola may use your permitted location for nearby results. Add a city to search farther away.
+          </Text>
+          {!isSearching && (
+            <View style={styles.categories}>
+              {nearbyCategories.map(category => (
+                <Pressable key={category} accessibilityRole="button" accessibilityLabel={'Nearby ' + category}
+                  style={styles.category} onPress={() => { Keyboard.dismiss(); runSearch(category, 'nearbysearch', true); }}>
+                  <Text style={styles.categoryLabel}>{category}</Text>
+                </Pressable>
+              ))}
+            </View>
+          )}
+          {source === 'nearbysearch' && isSearching && (
+            <Text style={styles.emptyHint}>Ola Nearby · within 5 km · straight-line distances</Text>
+          )}
           {/* ── Search results ── */}
           {isSearching && !loading && results.length > 0 ? (
-            <Section label="RESULTS">
+            <Section label={photon ? 'PHOTON · © OPENSTREETMAP' : biased ? 'OLA MAPS · WITH DISTANCE' : 'OLA MAPS'}>
+              {weak ? <Text style={styles.emptyHint}>No close match confirmed. Check the name and area.</Text> : null}
               {results.map((place, index) => (
                 <Row
                   key={place.id}
-                  accent={index === 0}
+                  accent={index === 0 && !weak}
                   isLast={index === results.length - 1}
                   leading={
-                    index === 0 ? (
+                    index === 0 && !weak ? (
                       <Icon color={colors.primary} name="ph:map-pin-fill" size={20} />
                     ) : (
                       <Icon color={colors.onSurfaceVariant} name="ph:map-pin" size={20} />
                     )
                   }
                   onPress={() => handleSelect(place)}
-                  subtitle={place.displayName}
+                  subtitle={[
+                    place.distanceKm == null ? null : place.distanceKm.toFixed(1) + ' km',
+                    !place.point ? 'Check pin on tap' : null,
+                    place.locality !== place.name ? place.locality : null,
+                  ].filter(Boolean).join(' · ')}
                   title={place.name}
                 />
               ))}
@@ -350,11 +464,12 @@ export default function SearchScreen() {
           ) : null}
 
           {openError ? <Text accessibilityRole="alert" style={styles.errorText}>Couldn’t open Google Maps. Try selecting the place again.</Text> : null}
-          {isSearching && searchError ? <View style={styles.emptyState}>
-            <Text accessibilityRole="alert" style={styles.emptyTitle}>Search couldn’t connect</Text>
-            <Text style={styles.emptyHint}>Check your connection and try again.</Text>
-            <PrimaryButton label="Try again" onPress={() => handleChange(query)} variant="outline" />
-          </View> : null}
+          {!loading && searchError ? (
+            <View style={styles.emptyState}>
+              <Text accessibilityRole="alert" style={styles.emptyHint}>{searchError}</Text>
+              {isSearching ? <PrimaryButton label="Retry Ola search" onPress={() => runSearch(query, source === 'nearbysearch' ? source : 'autocomplete', true)} variant="outline" /> : null}
+            </View>
+          ) : null}
           {/* No results */}
           {isSearching && !loading && !searchError && results.length === 0 ? (
             <View style={styles.emptyState}>
@@ -364,10 +479,23 @@ export default function SearchScreen() {
                 size={48}
               />
               <Text style={styles.emptyTitle}>No places found</Text>
-              <Text style={styles.emptyHint}>Try shorter words or check spelling</Text>
+              <Text style={styles.emptyHint}>Try including a locality, city or PIN code.</Text>
             </View>
           ) : null}
 
+          {isSearching && !loading && source === 'autocomplete' && !searchError ? (
+            <PrimaryButton label="More results · Ola Text Search" onPress={more} variant="outline" />
+          ) : null}
+          {isSearching && !loading && !photon && (searchError || !results.length || weak) ? (
+            <View style={styles.section}>
+              <Text style={styles.emptyHint}>Send only your search text to Photon (OpenStreetMap), without GPS.</Text>
+              <PrimaryButton label="Search with Photon" onPress={() => runSearch(query, 'photon', true)} variant="outline" />
+            </View>
+          ) : null}
+          {!isSearching && navMode === 'ola' && !picking ? (
+            <PrimaryButton label="Plan stops or compare travel times" variant="outline"
+              onPress={() => { cancel(); Keyboard.dismiss(); router.replace('/planner'); }} />
+          ) : null}
           {/* ── Recent history ── */}
           {!isSearching && history.length > 0 ? (
             <Section label="RECENT">
@@ -380,8 +508,7 @@ export default function SearchScreen() {
                     handleSelect({
                       name: h.name,
                       displayName: h.displayName,
-                      lat: h.lat,
-                      lon: h.lon,
+                      point: { lat: h.lat, lon: h.lon },
                     })
                   }
                   title={h.name}
@@ -414,8 +541,7 @@ export default function SearchScreen() {
                       handleSelect({
                         name: sp.label,
                         displayName: sp.name,
-                        lat: sp.lat,
-                        lon: sp.lon,
+                        point: { lat: sp.lat, lon: sp.lon },
                       });
                     }}
                     subtitle={unset ? 'Not set' : sp.name || 'Not set'}
@@ -427,7 +553,7 @@ export default function SearchScreen() {
           ) : null}
 
           {/* ── Drop pin ── */}
-          <View style={styles.dropPinCard}>
+          {navMode === 'ola' && !picking ? <View style={styles.dropPinCard}>
             <Row
               isLast
               leading={<Icon color={colors.onSurface} name="ph:crosshair" size={20} />}
@@ -435,7 +561,7 @@ export default function SearchScreen() {
               title="Drop a pin on map"
               trailing={<Icon color={colors.onSurfaceVariant} name="ph:caret-right" size={16} />}
             />
-          </View>
+          </View> : null}
 
           {/* Empty-history hint */}
           {!isSearching && history.length === 0 && savedPlaces.every((sp) => sp.lat === 0) ? (
@@ -565,6 +691,10 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.xxl,
     gap: spacing.lg,
   },
+  categories: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  category: { backgroundColor: colors.surfaceContainer, paddingHorizontal: 14, minHeight: 44,
+    borderRadius: 22, justifyContent: 'center' },
+  categoryLabel: { fontFamily: fonts.body, color: colors.onSurface, fontSize: 14 },
   section: {
     gap: spacing.sm,
   },

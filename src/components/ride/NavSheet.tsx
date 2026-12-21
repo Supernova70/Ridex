@@ -14,6 +14,7 @@ import * as IntentLauncher from 'expo-intent-launcher';
 
 import Icon from '@/components/Icon';
 import PrimaryButton from '@/components/PrimaryButton';
+import { trafficLegend } from '@/components/ride/traffic-legend';
 import RoutePicker from '@/components/ride/RoutePicker';
 import { log } from '@/lib/log';
 import { exportBridgeDiagnostics, getBridgeHealth, type BridgeHealth } from '@/services/nav-bridge/listener';
@@ -118,6 +119,7 @@ const skelStyles = StyleSheet.create({
 // ─── Route preview bottom card ────────────────────────────────────────────────
 
 export function RoutePreview({ onLayout }: { onLayout?: (event: LayoutChangeEvent) => void }) {
+  const routeError = useNavigation((s) => s.errorMessage);
   const destination = useNavigation((s) => s.destination);
   const routes = useNavigation((s) => s.routes);
   const selectedRouteIndex = useNavigation((s) => s.selectedRouteIndex);
@@ -147,7 +149,7 @@ export function RoutePreview({ onLayout }: { onLayout?: (event: LayoutChangeEven
 
   // Resolve a recent fix first, then request GPS. Ignore work from dismissed destinations.
   useEffect(() => {
-    if (!destination || destination.name === '__PIN_DROP__' || destination.lat === 0) return;
+    if (!destination || destination.name === '__PIN_DROP__' || destination.pendingPin) return;
     let cancelled = false;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     (async () => {
@@ -162,7 +164,8 @@ export function RoutePreview({ onLayout }: { onLayout?: (event: LayoutChangeEven
         ]);
         clearTimeout(deadline);
         if (cancelled) return;
-        if (useNavigation.getState().status !== 'idle') return;
+        const current = useNavigation.getState();
+        if (current.destination !== destination || current.status !== 'idle') return;
         await loadRoute(loc.coords.latitude, loc.coords.longitude);
         if (!cancelled) setLoadedAt(Date.now());
       } catch (e) {
@@ -175,7 +178,7 @@ export function RoutePreview({ onLayout }: { onLayout?: (event: LayoutChangeEven
     return () => { cancelled = true; clearTimeout(deadline); };
   }, [destination, loadRoute, locationAttempt]);
 
-  if (!destination || destination.name === '__PIN_DROP__') return null;
+  if (!destination || destination.pendingPin || destination.name === '__PIN_DROP__') return null;
 
   if (status === 'idle') {
     return (
@@ -203,8 +206,9 @@ export function RoutePreview({ onLayout }: { onLayout?: (event: LayoutChangeEven
       <View style={styles.previewCard} onLayout={onLayout}>
         <View style={styles.errorRow}>
           <MaterialCommunityIcons color={colors.error} name="wifi-off" size={20} />
-          <Text style={styles.previewError}>Could not find a route — check connection</Text>
+          <Text style={styles.previewError}>{routeError || 'Could not find a route'}</Text>
         </View>
+        <PrimaryButton label="Try again" onPress={() => useNavigation.getState().setDestination({ ...destination })} />
         <Pressable onPress={reset} style={styles.previewBtn}>
           <Text style={styles.previewBtnText}>Dismiss</Text>
         </Pressable>
@@ -214,19 +218,37 @@ export function RoutePreview({ onLayout }: { onLayout?: (event: LayoutChangeEven
 
   if (status === 'preview' && route) {
     const etaStr = fmtEta(loadedAt, route.duration);
+    const levels = [...new Set(route.traffic?.map(segment => segment.level))].sort((a, b) => a - b);
 
     return (
       <View style={styles.previewCard} onLayout={onLayout}>
         <View style={styles.accentLeft} />
 
         <View style={styles.cardHeadRow}>
-          <Text style={styles.eyebrow}>04 / Route options</Text>
+          <Text style={styles.eyebrow}>{route.mode === 'driving' ? 'OSRM · Car route' : 'Ola · Bike route'}</Text>
           <View style={styles.statePill}>
             <Text style={styles.statePillText}>Not navigating</Text>
           </View>
         </View>
 
+        {!!destination.waypoints?.length && (
+          <Text numberOfLines={2} style={styles.locationHint}>
+            {[...destination.waypoints, destination].map((stop, index) => `${index + 1}. ${stop.name}`).join(' → ')}
+          </Text>
+        )}
         <RoutePicker />
+        {levels.length > 0 && (
+          <View accessible style={styles.trafficRow}
+            accessibilityLabel={`Ola Maps traffic at route calculation. ${levels.map(level => trafficLegend[level].label).join(', ')}`}>
+            <Text style={styles.locationHint}>Ola traffic · {loadedAt ? fmtClock(loadedAt) : 'at search'}</Text>
+            {levels.map(level => (
+              <View key={level} style={styles.trafficItem}>
+                <View style={[styles.trafficLine, { backgroundColor: trafficLegend[level].color }]} />
+                <Text style={styles.locationHint}>{trafficLegend[level].label}</Text>
+              </View>
+            ))}
+          </View>
+        )}
 
         <View style={styles.etaBlock}>
           <Text style={styles.eyebrow}>ETA</Text>
@@ -931,6 +953,9 @@ const styles = StyleSheet.create({
   },
 
   // Route preview bottom sheet
+  trafficRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', columnGap: 10 },
+  trafficItem: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  trafficLine: { height: 5, width: 14, borderRadius: 3 },
   locationHint: {
     fontFamily: fonts.body, fontSize: 13, lineHeight: 20, color: colors.onSurfaceVariant,
   },

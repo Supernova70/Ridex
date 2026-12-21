@@ -28,6 +28,7 @@ import { useConnection } from '@/state/connection';
 import { useGoogleBridgeSetup } from '@/state/google-bridge-setup';
 import { useNavSource, type NavMode } from '@/state/nav-source';
 import { useSettingsStore } from '@/state/settings';
+import { mapStyles, type MapStyle } from '@/services/map-style';
 import { useUpdater } from '@/state/updater';
 import { useRide } from '@/state/ride';
 import { colors, fonts, radius, spacing, typography } from '@/theme';
@@ -522,6 +523,11 @@ export default function SettingsScreen() {
   const protomapsApiKey = useSettingsStore((s) => s.protomapsApiKey);
   const setOlaApiKey = useSettingsStore((s) => s.setOlaApiKey);
   const setProtomapsApiKey = useSettingsStore((s) => s.setProtomapsApiKey);
+  const backup = useSettingsStore((s) => s.protomapsBackup);
+  const setBackup = useSettingsStore((s) => s.setProtomapsBackup);
+  const mapStyle = useSettingsStore((s) => s.mapStyle);
+  const setMapStyle = useSettingsStore((s) => s.setMapStyle);
+  const [showStyles, setShowStyles] = useState(false);
 
   const [showProtocol, setShowProtocol] = useState(false);
   const [customPacket, setCustomPacket] = useState('1g00030108P37M000');
@@ -816,18 +822,47 @@ export default function SettingsScreen() {
         </View>
 
         <View style={styles.group}>
-          <SectionLabel>03 / API KEYS</SectionLabel>
+          <SectionLabel>03 / MAPS &amp; API KEYS</SectionLabel>
           <View style={styles.card}>
             <ApiKeyRow
-              help="Free at maps.olakrutrim.com — needed for search + routing"
+              help="Street map, search and routing · plan limits apply"
               label="OLA Maps API Key"
               onSave={setOlaApiKey}
               placeholder="Enter your OLA Maps key"
               value={olaApiKey}
             />
             <Divider />
+            <SettingRow
+              label="Ola map style"
+              sub="Regional labels use the light map where available."
+              onPress={() => setShowStyles(v => !v)}
+              right={<Text style={styles.rowLabel}>{mapStyles[mapStyle]} {showStyles ? '▴' : '▾'}</Text>}
+            />
+            {showStyles && (
+              <View style={styles.mapChoices}>
+                {(Object.keys(mapStyles) as MapStyle[]).map(style => (
+                  <Pressable key={style} accessibilityRole="radio"
+                    accessibilityState={{ checked: style === mapStyle }}
+                    onPress={() => { void setMapStyle(style); setShowStyles(false); }}
+                    style={[styles.mapChoice, style === mapStyle && styles.segmentActive]}>
+                    <Text style={[styles.segmentLabel, style === mapStyle && styles.segmentLabelActive]}>
+                      {mapStyles[style]}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            )}
+            <Divider />
+            <SettingRow
+              label="Protomaps backup"
+              sub={backup && !protomapsApiKey ? 'Add a Protomaps key below to enable backup.' :
+                'If Ola is unavailable, load English tiles from Protomaps using your key and quota.'}
+              right={<Switch value={backup} onValueChange={setBackup} accessibilityLabel="Protomaps backup"
+                thumbColor={backup ? colors.primary : colors.onSurfaceMuted} />}
+            />
+            <Divider />
             <ApiKeyRow
-              help="Free at protomaps.com — needed for dark map tiles"
+              help="Optional · used only when backup is enabled"
               label="Protomaps API Key"
               onSave={setProtomapsApiKey}
               placeholder="Enter your Protomaps key"
@@ -896,6 +931,8 @@ export default function SettingsScreen() {
 }
 
 const styles = StyleSheet.create({
+  mapChoices: { flexDirection: 'row', flexWrap: 'wrap', padding: 12, gap: 6 },
+  mapChoice: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 12, borderRadius: radius.md },
   screen: {
     flex: 1,
     backgroundColor: colors.background,

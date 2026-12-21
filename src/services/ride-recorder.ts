@@ -5,8 +5,7 @@
  * the entire app lifetime while recording. Fans out to:
  *   1. useTelemetry.setSpeed()  — drives BLE nav-packet speed field
  *   2. useRide.recordGpsPoint() — builds GPS trace for history
- *   3. setSearchOrigin()        — keeps search results geographically biased
- *   4. auto-advance             — calls advanceStep() when within 25 m of next
+ *   3. auto-advance             — calls advanceStep() when within 25 m of next
  *                                  step's maneuver coordinate (Phase B)
  *
  * startRecorder() / stopRecorder() are called by navigation.ts and by the
@@ -20,7 +19,6 @@ import { startRideLocation, stopRideLocation } from '@/platform/ride-location';
 
 import { directionForManeuver } from '@/ble/nav-packet';
 import { log } from '@/lib/log';
-import { setSearchOrigin } from '@/services/geocoding';
 import { useNavigation } from '@/state/navigation';
 import { useRide } from '@/state/ride';
 import { useTelemetry } from '@/state/telemetry';
@@ -80,8 +78,6 @@ export async function startRecorder(profile: RecorderProfile = 'navigation'): Pr
           }
 
           if (generation !== startGeneration) return;
-
-          setSearchOrigin(latitude, longitude);
 
           // A previous in-app route must never overwrite Maps bridge guidance.
           if (profile !== 'navigation') return;

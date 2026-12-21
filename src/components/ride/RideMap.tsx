@@ -1,16 +1,21 @@
 import { router } from 'expo-router';
-import { memo, useCallback, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View, Text, Pressable, type NativeSyntheticEvent } from 'react-native';
 import {
   Map,
   Camera,
   UserLocation,
+  TransformRequestManager,
+  LogManager,
+  type MapRef,
   type CameraRef,
   type ViewStateChangeEvent,
 } from '@maplibre/maplibre-react-native';
 
 import { colors, fonts, radius } from '@/theme';
 import { log } from '@/lib/log';
+import { mapSources } from '@/services/map-style';
+import { useSettingsStore } from '@/state/settings';
 
 import RouteLayer from '@/components/ride/RouteLayer';
 
@@ -18,46 +23,66 @@ const NO_MAP_INSET = { top: 0, right: 0, bottom: 0, left: 0 } as const;
 
 function RideMap({
   cameraRef,
-  mapStyleUrl,
   cameraPadding,
   isNavActive,
   isCentered,
   navIdle,
   focused,
-  originLat,
-  originLon,
   onLongPress,
   onRegionWillChange,
 }: {
   cameraRef: React.RefObject<CameraRef | null>;
-  mapStyleUrl: string;
   cameraPadding: { top: number; bottom: number; left: number; right: number };
   isNavActive: boolean;
   isCentered: boolean;
   navIdle: boolean;
   /** False when the Navigate tab is not the visible tab. */
   focused: boolean;
-  originLat: number | null;
-  originLon: number | null;
   onLongPress: (event: any) => void;
   onRegionWillChange: (event: NativeSyntheticEvent<ViewStateChangeEvent>) => void;
 }) {
-  const [failedStyle, setFailedStyle] = useState<string | null>(null);
-  const [mapStatus, setMapStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const fallback = 'https://tiles.openfreemap.org/styles/dark';
-  const effectiveStyle = failedStyle === mapStyleUrl ? fallback : mapStyleUrl;
+  const mapRef = useRef<MapRef>(null);
+  const hydrated = useSettingsStore(s => s.hydrated);
+  const olaKey = useSettingsStore(s => s.olaApiKey);
+  const backup = useSettingsStore(s => s.protomapsBackup);
+  const protoKey = useSettingsStore(s => s.protomapsBackup ? s.protomapsApiKey : '');
+  const style = useSettingsStore(s => s.mapStyle);
+  const sources = useMemo(() => mapSources(style, olaKey, backup, protoKey), [style, olaKey, backup, protoKey]);
+  const [session, setSession] = useState({ sources, index: 0, attempt: 0, ready: false });
+  const source = session.sources === sources ? sources[session.index] : undefined;
+  const [authorized, setAuthorized] = useState(-1);
+  const [started, setStarted] = useState(-1);
+  const mapStatus = !hydrated || session.sources !== sources ? 'loading'
+    : !source ? 'error' : session.ready ? 'ready' : 'loading';
+  if (session.sources !== sources) {
+    setSession({ sources, index: 0, attempt: session.attempt + 1, ready: false });
+  } else if (focused && started !== session.attempt) {
+    setStarted(session.attempt);
+  }
+  // Keep credentials out of React props, cache URLs and renderer errors.
+  // Register before mounting the Map so style and child requests use the same scope.
+  useEffect(() => {
+    if (!source || !hydrated) return;
+    LogManager.onLog(({ tag, message }) => /transformrequest/i.test(tag) || /[?&](api_)?key=/i.test(message));
+    const id = TransformRequestManager.addUrlSearchParam(source.auth);
+    // Android dispatches registration to its UI thread.
+    const frame = requestAnimationFrame(() => setAuthorized(session.attempt));
+    return () => {
+      cancelAnimationFrame(frame);
+      TransformRequestManager.removeUrlSearchParam(id);
+    };
+  }, [source, hydrated, session.attempt]);
   const handleMapFailure = useCallback(() => {
     log.warn('RideMap', 'Map style could not load');
-    if (effectiveStyle !== fallback) {
-      setFailedStyle(mapStyleUrl);
-      setMapStatus('loading');
-    } else setMapStatus('error');
-  }, [effectiveStyle, mapStyleUrl]);
+    setSession(current => current === session ? {
+      sources, index: session.index + 1, attempt: session.attempt + 1, ready: false,
+    } : current);
+  }, [session, sources]);
   useEffect(() => {
-    if (!focused || mapStatus !== 'loading') return;
+    if (!focused || !source || mapStatus !== 'loading') return;
     const timer = setTimeout(handleMapFailure, 15000);
     return () => clearTimeout(timer);
-  }, [focused, mapStatus, handleMapFailure]);
+  }, [focused, source, mapStatus, handleMapFailure]);
 
   // Battery: the map otherwise renders at the device's max frame rate the whole
   // time it exists. 60 only while actively navigating (smooth camera track),
@@ -74,13 +99,15 @@ function RideMap({
 
   return (
     <View style={styles.map}>
-    <Map
-      mapStyle={effectiveStyle}
+    {source && authorized === session.attempt && started === session.attempt && <Map
+      ref={mapRef}
+      key={session.attempt}
+      mapStyle={source.url}
       // Map-level insets survive Android's GPS-follow camera updates.
       // Camera-stop padding is overwritten by the native tracking controller.
       contentInset={isNavActive ? cameraPadding : NO_MAP_INSET}
-      onWillStartLoadingMap={() => setMapStatus('loading')}
-      onDidFinishLoadingMap={() => setMapStatus('ready')}
+      onDidFinishLoadingMap={() => setSession(current => current === session && !current.ready
+        ? { ...current, ready: true } : current)}
       onDidFailLoadingMap={handleMapFailure}
       style={styles.map}
       preferredFramesPerSecond={preferredFramesPerSecond}
@@ -104,18 +131,31 @@ function RideMap({
       <RouteLayer
         cameraRef={cameraRef}
         cameraPadding={cameraPadding}
-        originLat={originLat}
-        originLon={originLon}
+        ready={focused && mapStatus === 'ready'}
       />
-    </Map>
+    </Map>}
+    {source && mapStatus === 'ready' && (
+      <Pressable accessibilityRole="button" accessibilityLabel={source.credit + ' · Attribution'}
+        hitSlop={8} onPress={() => mapRef.current?.showAttribution()}
+        style={[styles.credit, { bottom: cameraPadding.bottom }]}>
+        <Text style={styles.creditText}>{source.credit} ⓘ</Text>
+      </Pressable>
+    )}
     {mapStatus !== 'ready' && (
-      <View style={styles.notice}>
+      <View style={[styles.notice, { top: cameraPadding.top }]}>
         <Text style={styles.noticeTitle}>{mapStatus === 'loading' ? 'Loading street map…' : 'Map unavailable'}</Text>
         {mapStatus === 'error' && <>
-          <Text style={styles.noticeText}>Check your connection and map settings.</Text>
+          <Text style={styles.noticeText}>{sources.length ? 'Check connection and map key.' : 'Add an Ola Maps key in Settings.'}</Text>
+          <View style={styles.actions}>
+          {sources.length > 0 && <Pressable accessibilityRole="button" onPress={() => {
+            setSession({ sources, index: 0, attempt: session.attempt + 1, ready: false });
+          }} style={styles.retry}>
+            <Text style={styles.retryText}>Retry map</Text>
+          </Pressable>}
           <Pressable accessibilityRole="button" onPress={() => router.push('/(tabs)/settings')} style={styles.retry}>
             <Text style={styles.retryText}>Map settings</Text>
           </Pressable>
+          </View>
         </>}
       </View>
     )}
@@ -125,7 +165,10 @@ function RideMap({
 
 const styles = StyleSheet.create({
   map: { flex: 1 },
-  notice: { position: 'absolute', top: '48%', left: 24, right: 24, padding: 20, borderRadius: radius.lg, backgroundColor: colors.surfaceContainer },
+  credit: { position: 'absolute', left: 10, padding: 6, backgroundColor: colors.surfaceContainer, borderRadius: radius.md },
+  creditText: { color: colors.onSurface, fontFamily: fonts.body, fontSize: 11 },
+  actions: { flexDirection: 'row', gap: 24 },
+  notice: { position: 'absolute', left: 24, right: 24, padding: 14, borderRadius: radius.lg, backgroundColor: colors.surfaceContainer },
   noticeTitle: { fontFamily: fonts.bodyBold, fontSize: 16, color: colors.onSurface },
   noticeText: { fontFamily: fonts.body, fontSize: 13, color: colors.onSurfaceVariant, marginTop: 8 },
   retry: { minHeight: 48, justifyContent: 'center', marginTop: 8 },

@@ -9,7 +9,7 @@
  *
  * Fallback: OSRM public server
  *   - Kicks in silently if OLA fails or times out
- *   - Ensures routing always works even without internet to OLA
+ *   - Driving mode only. Never used for the multi-stop planner.
  *
  * Architecture rule: no react/react-native imports here.
  */
@@ -36,7 +36,33 @@ export interface RouteStep {
   lon: number;
 }
 
+export interface TrafficInterval {
+  start: number;
+  end: number;
+  level: 0 | 5 | 10 | 15;
+}
+
+// Ola Directions describes shared endpoints in decoded overview-polyline indices.
+// Reject a partial or mismatched advisory rather than coloring the wrong road.
+export function parseTraffic(value: unknown, pointCount: number): TrafficInterval[] | undefined {
+  if (typeof value !== 'string' || !value.trim() || pointCount < 2) return;
+  const intervals: TrafficInterval[] = [];
+  let cursor = 0;
+  for (const part of value.split('|')) {
+    if (!/^\s*\d+\s*,\s*\d+\s*,\s*\d+\s*$/.test(part)) return;
+    const [start, end, level] = part.split(',').map(Number);
+    if (start !== cursor || end <= start || end >= pointCount) return;
+    if (level !== 0 && level !== 5 && level !== 10 && level !== 15) return;
+    intervals.push({ start, end, level });
+    cursor = end;
+  }
+  return cursor === pointCount - 1 ? intervals : undefined;
+}
+
 export interface PlannedRoute {
+  mode?: 'bike' | 'driving';
+  provider?: 'Ola' | 'OSRM';
+  traffic?: TrafficInterval[];
   distance: number;  // metres
   duration: number;  // seconds
   coordinates: [number, number][];  // [lat, lon] pairs for map polyline
@@ -73,6 +99,7 @@ function decodePolyline(encoded: string): [number, number][] {
     let res = 0;
     do {
       b = encoded.charCodeAt(index++) - 63;
+      if (!Number.isInteger(b) || b < 0 || b > 63 || shift > 25) throw new Error('Invalid polyline');
       res |= (b & 0x1f) << shift;
       shift += 5;
     } while (b >= 0x20);
@@ -82,6 +109,7 @@ function decodePolyline(encoded: string): [number, number][] {
     res = 0;
     do {
       b = encoded.charCodeAt(index++) - 63;
+      if (!Number.isInteger(b) || b < 0 || b > 63 || shift > 25) throw new Error('Invalid polyline');
       res |= (b & 0x1f) << shift;
       shift += 5;
     } while (b >= 0x20);
@@ -106,6 +134,8 @@ function parseOlaRoute(route: any): PlannedRoute {
     coordinates = decodePolyline(encodedPoly);
     log.info(TAG, `  polyline decoded: ${coordinates.length} pts`);
   }
+
+  const traffic = parseTraffic(route.travel_advisory, coordinates.length);
 
   // Format B — OSRM/GeoJSON style: geometry.coordinates [[lon,lat], ...]
   if (coordinates.length === 0 && route.geometry?.coordinates?.length) {
@@ -137,7 +167,7 @@ function parseOlaRoute(route: any): PlannedRoute {
   for (const leg of legs) {
     for (const step of (leg.steps ?? [])) {
       // Instruction: prefer html_instructions (Google), fall back to name (OSRM)
-      const rawInstr = step.html_instructions ?? step.instruction ?? '';
+      const rawInstr = step.html_instructions ?? step.instructions ?? step.instruction ?? '';
       const instruction = stripHtml(rawInstr) || (step.name ? `Continue on ${step.name}` : 'Continue');
 
       // Location: Google uses start_location {lat,lng}, OSRM uses maneuver.location [lon,lat]
@@ -157,73 +187,148 @@ function parseOlaRoute(route: any): PlannedRoute {
         : [step.maneuver?.type, step.maneuver?.modifier].filter(Boolean).join('-') || (describedExit === undefined ? 'straight' : 'roundabout');
 
       const roundaboutExit = step.maneuver?.exit ?? describedExit;
+      // An arrival at a via point must not end the navigation session.
+      if (leg !== legs[legs.length - 1] && /arriv|destination/i.test(maneuver)) {
+        if (distance > 0) {
+          steps.push({ maneuver: 'straight', instruction: 'Continue to next stop', name: '', distance, duration, lat, lon });
+        }
+        continue;
+      }
       steps.push({ maneuver, roundaboutExit, instruction, name: step.name ?? '', distance, duration, lat, lon });
     }
   }
 
-  // Duration/distance at route level: handle {value, text} or plain number
-  const leg0 = legs[0] ?? {};
-  const distance =
-    typeof route.distance === 'number' ? route.distance
-    : leg0.distance?.value ?? leg0.distance ?? 0;
-  const duration =
-    typeof route.duration === 'number' ? route.duration
-    : leg0.duration?.value ?? leg0.duration ?? 0;
-
-  return { distance, duration, coordinates, steps };
+  const total = (field: 'distance' | 'duration') => {
+    const value = route[field]?.value ?? route[field];
+    if (Number.isFinite(value)) return value;
+    return legs.reduce((sum, leg) => {
+      const n = leg[field]?.value ?? leg[field];
+      return Number.isFinite(n) && n >= 0 ? sum + n : NaN;
+    }, 0);
+  };
+  return {
+    distance: total('distance'), duration: total('duration'), coordinates, steps, traffic,
+    provider: 'Ola', mode: 'bike',
+  };
 }
 
-async function fetchOlaRoutes(
-  fromLat: number, fromLon: number,
-  toLat: number, toLon: number,
-  signal: AbortSignal,
-): Promise<PlannedRoute[]> {
-  // OLA: coordinates as "lat,lon" (NOT lon,lat like OSRM)
-  const params = new URLSearchParams({
-    origin: `${fromLat},${fromLon}`,
-    destination: `${toLat},${toLon}`,
-    alternatives: 'true',
-    mode: 'driving',
-    api_key: getOlaApiKey(),
+export type Point = { lat: number; lon: number };
+
+function validPoint({ lat, lon }: Point) {
+  return Number.isFinite(lat) && Math.abs(lat) <= 90 && Number.isFinite(lon) && Math.abs(lon) <= 180;
+}
+
+function locations(origin: Point, stops: Point[]) {
+  if (!stops.length || stops.length > 5 || ![origin, ...stops].every(validPoint)) {
+    throw new Error('Choose one to five valid stops.');
+  }
+  return [origin, ...stops].map(p => `${p.lat},${p.lon}`);
+}
+
+class RoutingError extends Error {}
+
+// Single attempt per action. Never include a URL, provider body or fetch exception in an error.
+async function olaRequest(
+  endpoint: 'distanceMatrix' | 'routeOptimizer' | 'directions',
+  query: Record<string, string>, signal?: AbortSignal,
+) {
+  const key = getOlaApiKey().trim();
+  if (!key) throw new RoutingError('Add an Ola Maps key in Settings.');
+  if (signal?.aborted) throw new RoutingError('Cancelled.');
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel);
+  const timer = setTimeout(cancel, TIMEOUT_MS);
+  try {
+    const params = new URLSearchParams({ ...query, mode: 'bike', api_key: key });
+    const response = await fetch(`${OLA_BASE}/routing/v1/${endpoint}?${params}`, {
+      method: endpoint === 'distanceMatrix' ? 'GET' : 'POST',
+      headers: { 'X-Request-Id': uuid(), 'Content-Type': 'application/json' },
+      signal: controller.signal,
+    });
+    if (response.status === 401 || response.status === 403) throw new RoutingError('Check your Ola Maps key and API access.');
+    if (response.status === 429) throw new RoutingError('Ola request limit reached. Try again later.');
+    if (!response.ok) throw new RoutingError('Ola routing unavailable. Check the stops or retry later.');
+    const data = await response.json();
+    if (controller.signal.aborted) throw new Error();
+    if (data?.status === 'PARTIAL' && endpoint === 'distanceMatrix') return data;
+    if (!['OK', 'SUCCESS'].includes(String(data?.status).toUpperCase())) {
+      throw new RoutingError('No bike route found. Check the stops.');
+    }
+    return data;
+  } catch (error) {
+    if (signal?.aborted) throw new RoutingError('Cancelled.');
+    if (controller.signal.aborted) throw new RoutingError('Ola routing timed out.');
+    if (error instanceof RoutingError) throw error;
+    throw new RoutingError('Could not reach Ola Maps. Try again.');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+export async function fetchMatrix(origin: Point, stops: Point[], signal?: AbortSignal):
+  Promise<({ distance: number; duration: number } | null)[]> {
+  const [origins, ...destinations] = locations(origin, stops);
+  const data = await olaRequest('distanceMatrix', { origins, destinations: destinations.join('|') }, signal);
+  const cells = data.rows?.[0]?.elements;
+  if (!Array.isArray(cells) || cells.length !== stops.length) throw new Error('Incomplete distance matrix.');
+  return cells.map(cell => {
+    if (cell?.status !== 'OK') return null;
+    const { distance, duration } = cell;
+    return Number.isFinite(distance) && distance >= 0 && Number.isFinite(duration) && duration >= 0
+      ? { distance, duration } : null;
   });
+}
 
-  const url = `${OLA_BASE}/routing/v1/directions?${params.toString()}`;
-  log.info(TAG, 'OLA route fetch:', `${fromLat},${fromLon} → ${toLat},${toLon}`);
+export async function optimizeStops(origin: Point, stops: Point[], signal?: AbortSignal): Promise<number[]> {
+  if (stops.length < 3) throw new Error('Add at least two stops before the destination.');
+  const data = await olaRequest('routeOptimizer', {
+    locations: locations(origin, stops).join('|'), source: 'first', destination: 'last',
+    round_trip: 'false', steps: 'false', overview: 'false',
+  }, signal);
+  const order = data.routes?.[0]?.waypoint_order;
+  const n = stops.length;
+  if (!Array.isArray(order) || order.length !== n + 1 || order[0] !== 0 || order[n] !== n ||
+      new Set(order).size !== n + 1 || !order.every(i => Number.isInteger(i) && i >= 0 && i <= n)) {
+    throw new Error('Ola returned an invalid stop order. Original order kept.');
+  }
+  return order.slice(1).map(i => i - 1);
+}
 
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'X-Request-Id': uuid(), 'Content-Type': 'application/json' },
-    signal,
+async function directions(start: Point, stops: Point[], alternatives: boolean, signal?: AbortSignal): Promise<PlannedRoute[]> {
+  const [origin, ...points] = locations(start, stops);
+  const destination = points.pop()!;
+  const data = await olaRequest('directions', {
+    origin, destination, alternatives: String(alternatives), overview: 'full', traffic_metadata: 'true',
+    ...(points.length ? { waypoints: points.join('|') } : {}),
+  }, signal);
+  if (!Array.isArray(data.routes)) return [];
+  return data.routes.flatMap((route: any) => {
+    try {
+      if (!alternatives && (route.legs?.length !== stops.length ||
+          !route.legs.every((leg: any) => leg.steps?.length))) return [];
+      const parsed = parseOlaRoute(route);
+      return usableRoute(parsed) ? [parsed] : [];
+    } catch {
+      return [];
+    }
   });
+}
 
-  if (!resp.ok) {
-    // Log full response body so we can see exactly what OLA rejected
-    const errBody = await resp.text().catch(() => '(unreadable)');
-    log.error(TAG, `OLA HTTP ${resp.status}:`, errBody.slice(0, 200));
-    return [];
+function usableRoute(route: PlannedRoute) {
+  return route.coordinates.length >= 2 && route.coordinates.every(([lat, lon]) => validPoint({ lat, lon })) &&
+    Number.isFinite(route.distance) && route.distance > 0 && Number.isFinite(route.duration) && route.duration > 0 &&
+    route.steps.length > 0 && route.steps.every(step => validPoint(step) && (step.lat !== 0 || step.lon !== 0)
+      && Number.isFinite(step.duration) && step.duration >= 0 && Number.isFinite(step.distance) && step.distance >= 0);
+}
+
+export async function fetchStopRoute(origin: Point, stops: Point[], signal?: AbortSignal): Promise<PlannedRoute> {
+  const [route] = await directions(origin, stops, false, signal);
+  if (!route) {
+    throw new Error('Incomplete bike route. Check your stops.');
   }
-
-  const data = await resp.json();
-  const status = (data.status ?? '').toLowerCase();
-  if (status !== 'ok' && status !== 'success') {
-    log.warn(TAG, 'OLA status:', data.status);
-    return [];
-  }
-
-  const routes: any[] = data.routes ?? [];
-  if (routes.length === 0) {
-    log.warn(TAG, 'OLA returned 0 routes in response');
-    return [];
-  }
-
-  // Debug: show what fields OLA actually returns so we can confirm geometry format
-  const firstRouteKeys = Object.keys(routes[0]).join(', ');
-  log.info(TAG, `OLA route fields: [${firstRouteKeys}]`);
-
-  const parsed = routes.map(parseOlaRoute);
-  const withCoords = parsed.filter((r) => r.coordinates.length > 0);
-  log.info(TAG, `OLA: ${parsed.length} route(s) from API, ${withCoords.length} with coords`);
-  return withCoords.length > 0 ? withCoords : parsed; // return even if no coords, so we get distance/duration
+  return route;
 }
 
 // ─── OSRM fallback ────────────────────────────────────────────────────────────
@@ -256,7 +361,7 @@ function parseOsrmRoute(route: any): PlannedRoute {
     }
   }
 
-  return { distance: route.distance, duration: route.duration, coordinates, steps };
+  return { distance: route.distance, duration: route.duration, coordinates, steps, provider: 'OSRM', mode: 'driving' };
 }
 
 async function fetchOsrmRoutes(
@@ -277,7 +382,7 @@ async function fetchOsrmRoutes(
   const data = await resp.json();
   if (!data.routes?.length) { log.warn(TAG, 'OSRM: 0 routes'); return []; }
 
-  return (data.routes as any[]).map(parseOsrmRoute);
+  return (data.routes as any[]).map(parseOsrmRoute).filter(usableRoute);
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -291,44 +396,23 @@ export async function fetchRoutes(
   fromLat: number, fromLon: number,
   toLat: number, toLon: number,
 ): Promise<PlannedRoute[]> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort();
-    log.error(TAG, `Request aborted after ${TIMEOUT_MS}ms`);
-  }, TIMEOUT_MS);
-
+  const origin = { lat: fromLat, lon: fromLon };
+  const destination = { lat: toLat, lon: toLon };
+  if (!validPoint(origin) || !validPoint(destination)) return [];
   try {
-    // Primary — OLA Maps (India road data)
-    const olaRoutes = await fetchOlaRoutes(fromLat, fromLon, toLat, toLon, controller.signal);
+    const routes = await directions(origin, [destination], true);
+    if (routes.length) return routes;
+  } catch {
+    log.warn(TAG, 'Ola unavailable, trying OSRM');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    return await fetchOsrmRoutes(fromLat, fromLon, toLat, toLon, controller.signal);
+  } catch {
+    return [];
+  } finally {
     clearTimeout(timer);
-    if (olaRoutes.length > 0) return olaRoutes;
-
-    // Fallback — OSRM (always available, global coverage)
-    log.info(TAG, 'Falling back to OSRM');
-    const osrmCtrl = new AbortController();
-    const osrmTimer = setTimeout(() => osrmCtrl.abort(), TIMEOUT_MS);
-    try {
-      const osrmRoutes = await fetchOsrmRoutes(fromLat, fromLon, toLat, toLon, osrmCtrl.signal);
-      clearTimeout(osrmTimer);
-      return osrmRoutes;
-    } finally {
-      clearTimeout(osrmTimer);
-    }
-  } catch (e) {
-    clearTimeout(timer);
-    const isAbort = e instanceof Error && e.name === 'AbortError';
-    if (!isAbort) log.error(TAG, 'fetchRoutes failed', e);
-
-    // Last resort OSRM attempt
-    try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
-      const r = await fetchOsrmRoutes(fromLat, fromLon, toLat, toLon, ctrl.signal);
-      clearTimeout(t);
-      return r;
-    } catch {
-      return [];
-    }
   }
 }
 

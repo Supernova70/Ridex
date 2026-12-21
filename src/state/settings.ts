@@ -11,6 +11,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { create } from 'zustand';
 
 import { log } from '@/lib/log';
+import { savedMapStyle, type MapStyle } from '@/services/map-style';
 
 const TAG = 'Settings';
 const STORAGE_KEY = '@ridex/settings';
@@ -20,6 +21,10 @@ interface SettingsState {
   olaApiKey: string;
   /** Protomaps API key (user enters in Settings) */
   protomapsApiKey: string;
+  protomapsBackup: boolean;
+  mapStyle: MapStyle;
+  setMapStyle: (style: MapStyle) => Promise<void>;
+  setProtomapsBackup: (enabled: boolean) => Promise<void>;
   /** Whether settings have been loaded from AsyncStorage */
   hydrated: boolean;
 
@@ -29,27 +34,37 @@ interface SettingsState {
   loadSettings: () => Promise<void>;
 }
 
-async function persist(state: Partial<{ olaApiKey: string; protomapsApiKey: string }>) {
+async function persist({ olaApiKey, protomapsApiKey, protomapsBackup, mapStyle }: SettingsState) {
   try {
-    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch (e) {
-    log.error(TAG, 'Failed to persist settings', e);
+    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify({ olaApiKey, protomapsApiKey, protomapsBackup, mapStyle }));
+  } catch {
+    log.error(TAG, 'Failed to persist settings');
   }
 }
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   olaApiKey: '',
   protomapsApiKey: '',
+  protomapsBackup: false,
+  mapStyle: 'dark',
+  setMapStyle: async (mapStyle) => {
+    set({ mapStyle });
+    await persist(get());
+  },
+  setProtomapsBackup: async (protomapsBackup) => {
+    set({ protomapsBackup });
+    await persist(get());
+  },
   hydrated: false,
 
   setOlaApiKey: async (key) => {
     set({ olaApiKey: key });
-    await persist({ olaApiKey: key, protomapsApiKey: get().protomapsApiKey });
+    await persist(get());
   },
 
   setProtomapsApiKey: async (key) => {
     set({ protomapsApiKey: key });
-    await persist({ olaApiKey: get().olaApiKey, protomapsApiKey: key });
+    await persist(get());
   },
 
   loadSettings: async () => {
@@ -58,16 +73,18 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       if (raw) {
         const data = JSON.parse(raw);
         set({
-          olaApiKey: data.olaApiKey ?? '',
-          protomapsApiKey: data.protomapsApiKey ?? '',
+          olaApiKey: typeof data.olaApiKey === 'string' ? data.olaApiKey : '',
+          protomapsApiKey: typeof data.protomapsApiKey === 'string' ? data.protomapsApiKey : '',
+          protomapsBackup: data.protomapsBackup === true,
+          mapStyle: savedMapStyle(data.mapStyle),
           hydrated: true,
         });
         log.info(TAG, 'Settings loaded');
       } else {
         set({ hydrated: true });
       }
-    } catch (e) {
-      log.error(TAG, 'Failed to load settings', e);
+    } catch {
+      log.error(TAG, 'Failed to load settings');
       set({ hydrated: true });
     }
   },
