@@ -6,6 +6,7 @@
  * dispatcher remain independently testable pure/in-process modules.
  */
 
+import { resolveWireDirection } from '@/ble/nav-packet';
 import { log } from '@/lib/log';
 import { dispatchManeuver, MANEUVER_FRESH_MS, resetDispatchState, suspendDispatch } from './dispatcher';
 import { decodeGoogleMapsNotification, type ManeuverSource } from './parser';
@@ -190,7 +191,7 @@ function onNotification(notification: NativeNotificationData): void {
     return;
   }
 
-  const result = decodeGoogleMapsNotification({
+  const decoded = decodeGoogleMapsNotification({
     payloadVersion: notification.payloadVersion,
     titleSource: notification.titleSource,
     title: notification.title,
@@ -205,6 +206,14 @@ function onNotification(notification: NativeNotificationData): void {
     locale: notification.locale,
     largeIconPath: notification.largeIconPath,
   }, now);
+
+  // Maps can name a maneuver the bike cannot display. Use the encoder's
+  // fallback rather than maintaining a second list of supported directions.
+  // Only a real arrival may enter the arrival lifecycle.
+  const step = decoded.ok ? decoded.maneuver : null;
+  const result = step && step.dir !== 'B' &&
+    resolveWireDirection(step.dir, step.distanceM, step.isUturn, step.roundaboutExit) === 'B'
+    ? { ok: false, reason: 'unsupported-maneuver' } as const : decoded;
 
   const masks = (Array.isArray(notification.iconMasks) ? notification.iconMasks : [notification.iconMask ?? '']).slice(0,2).filter(m => typeof m === 'string' && /^[0-9a-f]{576}$/i.test(m));
   const key = `${health.lastIconHash}:${result.ok ? result.maneuver.source : result.reason}`;

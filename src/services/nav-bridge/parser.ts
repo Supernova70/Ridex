@@ -81,24 +81,8 @@ function cleanField(value: string | undefined): string {
   if (typeof value !== 'string') return '';
   return value
     .slice(0, MAX_FIELD_CHARS)
-    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_FIELD_CHARS);
-}
-
-function combineText(notification: RawGoogleMapsNotification): string {
-  return [
-    notification.title,
-    notification.text,
-    notification.subText,
-    notification.bigText,
-    notification.summaryText,
-  ]
-    .map(cleanField)
-    .filter(Boolean)
-    .join(' · ')
-    .slice(0, MAX_COMBINED_CHARS);
+    .replace(/[\s\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]+/g, ' ')
+    .trim();
 }
 
 // Text fallback requires a leading instruction, never a road-name substring.
@@ -126,8 +110,8 @@ export function extractEtaAtMs(text: string, nowMs = Date.now()): number | undef
   }
 
   // Some Maps layouts show remaining duration but omit a clock ETA.
-  const hours = text.match(/\b(\d{1,2})\s*(?:h|hr|hrs|hour|hours|घंटे?|કલાક)\b/i);
-  const minutes = text.match(/\b(\d{1,3})\s*(?:min|mins|minute|minutes|मिनट|મિનિટ)\b/i);
+  const hours = text.match(/\b(\d{1,2})\s*(?:h|hr|hrs|hour|hours|घंटे?|કલાક)(?![\p{L}\p{M}\p{N}_])/iu);
+  const minutes = text.match(/\b(\d{1,3})\s*(?:min|mins|minute|minutes|मिनट|મિનિટ)(?![\p{L}\p{M}\p{N}_])/iu);
   if (hours || minutes) {
     const durationMinutes = (hours ? Number(hours[1]) * 60 : 0) + (minutes ? Number(minutes[1]) : 0);
     if (durationMinutes > 0 && durationMinutes <= 24 * 60) {
@@ -152,9 +136,12 @@ export function decodeGoogleMapsNotification(
   if (notification.payloadVersion !== undefined && notification.payloadVersion !== 2) {
     return {ok:false,reason:'native-contract-mismatch'};
   }
+  const title = cleanField(notification.title);
+  const text = cleanField(notification.text);
+  const primaryFields = [title, text];
   // Status takes precedence even when Maps retains the previous icon/distance.
   // This is an explicit English status fallback, not a claim of all-locale coverage.
-  if ([notification.title, notification.text].map(cleanField).some(field =>
+  if (primaryFields.some(field =>
     /^(?:rerouting|recalculating(?: route)?|finding (?:the )?best route)(?:[.\u2026\s]*$)/i.test(field))) {
     return {ok:false,reason:'rerouting'};
   }
@@ -162,24 +149,33 @@ export function decodeGoogleMapsNotification(
       (!Array.isArray(notification.iconMasks) || !notification.iconMasks.slice(0,2).some(mask => typeof mask === 'string' && /^[0-9a-f]{576}$/i.test(mask)))) {
     return {ok:false,reason:'icon-extraction-failed'};
   }
-  const instruction = combineText(notification);
+  const subText = cleanField(notification.subText);
+  const summaryText = cleanField(notification.summaryText);
+  const instruction = [title, text, subText, cleanField(notification.bigText), summaryText]
+    .filter(Boolean)
+    .join(' · ')
+    .slice(0, MAX_COMBINED_CHARS);
   // Do not borrow total-trip distance from expanded text or a road name.
-  const title = cleanField(notification.title);
-  const text = cleanField(notification.text);
-  const distanceField = /^(?:in\s+)?[\p{Decimal_Number}]/iu.test(title) && !/\b(?:remaining|total)\b/i.test(title)
-    ? title : /^(?:in\s+)?[\p{Decimal_Number}]/iu.test(text) && !/\b(?:remaining|total)\b/i.test(text)
-      ? text : '';
-  const distance = readDistanceM(distanceField, notification.locale);
+  const distances = primaryFields.map(field =>
+    /^(?:in\s+)?\p{Decimal_Number}/iu.test(field) && !/\b(?:remaining|total)\b/i.test(field)
+      ? readDistanceM(field, notification.locale) : null);
+  if (distances[0] !== null && distances[1] !== null && distances[0] !== distances[1]) {
+    return { ok: false, reason: 'unrecognized' };
+  }
+  const distance = distances[0] ?? distances[1];
   const distanceM = distance ?? 0;
-  const etaText = [notification.subText, notification.summaryText].map(cleanField).join(' · ');
-  const etaAtMs = readClockEta(etaText, nowMs, notification.locale) ?? extractEtaAtMs(etaText, nowMs);
-  const roundaboutExits = new Set([title, text].map(field => readRoundaboutExit(
-    normalizeDigits(field === distanceField && distance !== null
-      ? field.replace(/^(?:in\s+)?[\p{Decimal_Number}.,\u066b\u066c'’\s]+[\p{L}\p{M}.]+\s*[,–—:-]?\s*/iu, '')
-      : field),
-  )).filter(exit => exit !== undefined));
+  const etaText = [subText, summaryText].filter(Boolean).join(' · ');
+  const etaAtMs = etaText
+    ? readClockEta(etaText, nowMs, notification.locale) ?? extractEtaAtMs(etaText, nowMs)
+    : undefined;
+  const actions = primaryFields.map((field, index) => distances[index] !== null
+    ? field.replace(/^(?:in\s+)?[\p{Decimal_Number}.,\u066b\u066c'’\s]+[\p{L}\p{M}.]+\s*[,–—:-]?\s*/iu, '')
+    : field);
+  const roundaboutExits = new Set(actions.map(field => readRoundaboutExit(normalizeDigits(field)))
+    .filter(exit => exit !== undefined));
   const roundaboutExit = roundaboutExits.size === 1 ? [...roundaboutExits][0] : undefined;
-  const roundabout: NotificationParseResult | undefined = distance !== null && isSupportedRoundaboutExit(roundaboutExit)
+  const roundabout: NotificationParseResult | undefined = distance !== null &&
+    isSupportedRoundaboutExit(roundaboutExit) && !actions.some(explicitDirection)
     ? { ok: true, maneuver: { dir: 'roundabout', roundaboutExit, isUturn: false, instruction, distanceM, etaAtMs, source: 'text', confidence: 'medium' } }
     : undefined;
   const iconHash = cleanField(notification.iconHash).toLowerCase();
@@ -217,11 +213,13 @@ export function decodeGoogleMapsNotification(
       if (roundabout && (recognition.kind === 'unsupported' || recognition.kind === 'unknown')) return roundabout;
       // Compatibility escape hatch for an unfamiliar Maps glyph: only an
       // explicit leading action, never street-name substrings or uncertainty.
-      if (reason === 'unknown-icon' && distance !== null && recognition.kind === 'unknown') {
-        for (const field of [notification.title, notification.text].map(cleanField)) {
-          if (!/^(?:turn (?:slightly |sharply )?(?:left|right)|keep (?:left|right)|(?:make a )?u[ -]?turn|continue straight)(?:$|[.,]|\s+(?:onto|on|at|towards?|to|for|in)\b)/i.test(field)) continue;
-          const rule = explicitDirection(field);
-          if (rule) return {ok:true,maneuver:{dir:rule.dir,isUturn:rule.uturn,instruction,distanceM,etaAtMs,source:'text',confidence:'medium'}};
+      if (!roundaboutExits.size && distance !== null && recognition.kind === 'unknown') {
+        const [first, second] = actions.map(explicitDirection);
+        if (first && second && first !== second) return { ok: false, reason: 'unrecognized' };
+        const rule = first ?? second;
+        const command = /^(?:turn (?:slightly |sharply )?(?:left|right)|keep (?:left|right)|(?:make a )?u[ -]?turn|continue straight)(?:$|[.,]|\s+(?:onto|on|at|towards?|to|for|in)\b)/i;
+        if (rule && actions.some(field => command.test(field))) {
+          return {ok:true,maneuver:{dir:rule.dir,isUturn:rule.uturn,instruction,distanceM,etaAtMs,source:'text',confidence:'medium'}};
         }
       }
       return { ok: false, reason };
@@ -236,9 +234,10 @@ export function decodeGoogleMapsNotification(
   if (!instruction) return { ok: false, reason: 'empty' };
   if (roundaboutExits.size) return roundabout ?? { ok: false, reason: 'unrecognized' };
 
-  const rules = [title, text].map(explicitDirection).filter((rule): rule is DirectionRule => Boolean(rule));
-  if (new Set(rules.map(rule => rule.dir)).size > 1) return {ok:false,reason:'unrecognized'};
-  for (const rule of rules) {
+  const [first, second] = actions.map(explicitDirection);
+  if (first && second && first !== second) return { ok: false, reason: 'unrecognized' };
+  const rule = first ?? second;
+  if (rule) {
     if (distance === null && rule.dir !== 'B') return { ok: false, reason: 'missing-distance' };
     return {
       ok: true,

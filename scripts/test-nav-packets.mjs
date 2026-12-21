@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { buildNavString, buildNavPacket, buildRawNavString, directionForManeuver, validateDiagnosticString } from '../src/ble/nav-packet.ts';
+import { buildNavString, buildNavPacket, buildRawNavString, directionForManeuver, kilometreField, validateDiagnosticString } from '../src/ble/nav-packet.ts';
+import { baselinePayload, DIRECTION_CLEAR_PACKET, DIRECTION_TEST_GROUPS, DIRECTION_TRIALS, directionTestPayload } from '../src/ble/direction-diagnostics.ts';
 import { decodeGoogleMapsNotification } from '../src/services/nav-bridge/parser.ts';
 
 const eta = new Date(2026, 11, 11, 20, 36);
@@ -58,6 +59,51 @@ assert.throws(()=>buildRawNavString('g',30,eta,'20'));
 assert.equal(validateDiagnosticString(' 1g00030108P37M000\n'),'1g00030108P37M000');
 assert.equal(validateDiagnosticString('1e00030108P37M000'), '1e00030108P37M000');
 assert.equal(validateDiagnosticString('1g01500108P37K000'), '1g01500108P37K000');
+const diagnosticLetters = DIRECTION_TEST_GROUPS.flatMap(group => group.pairs.map(({ code }) => code));
+assert.equal(diagnosticLetters.sort().join(''), 'abcdefghijklmnopqrstuvwxyz');
+for (const lower of diagnosticLetters) {
+  for (const suffix of ['000', '001', '010', '020', '030', '040', '100']) {
+    const upper = lower.toUpperCase();
+    assert.equal(directionTestPayload(lower, suffix), `1${lower}00030108P37M${suffix}`);
+    assert.equal(directionTestPayload(upper, suffix), `1${upper}00030108P37M${suffix}`);
+  }
+}
+assert.equal(DIRECTION_CLEAR_PACKET, '1B00000108P37M000');
+assert.equal(baselinePayload({ direction: 'g', rawSuffix: '000', distanceM: 1500, etaHour: 0 }), '1g01500112A07M000');
+assert.equal(baselinePayload({ direction: 'i', distanceM: 200, etaHour: 12 }), '1G00200112P07M000');
+const trials = DIRECTION_TRIALS.flatMap(group => group.tests);
+assert.equal(new Set(trials.map(t => t.id)).size, 32);
+assert.equal(new Set(trials.map(t => t.payload)).size, trials.length);
+for (const { id, payload, compare } of trials) {
+  assert.equal(validateDiagnosticString(payload), payload, id);
+  if (!id.startsWith('K')) assert.match(payload, /^1[a-zA-Z]\d{5}108P37M\d{3}$/, id);
+  assert.notEqual(payload, DIRECTION_CLEAR_PACKET, id);
+  if (compare) {
+    assert.equal(validateDiagnosticString(compare), compare);
+    const differences = [[1, 2], [2, 8], [8, 14], [14, 17]].filter(([start, end]) =>
+      payload.slice(start, end) !== compare.slice(start, end));
+    assert.equal(differences.length, 1, `${id}: vary only one field`);
+  }
+}
+const guided = Object.fromEntries(trials.map(t => [t.id, t.payload]));
+assert.equal(guided.O002, '1B00030108P37M000'); // positive B is not the clear
+assert.equal(guided.O031, '1i00030108P37M001');
+assert.equal(guided.T12, '1U00500108P37M020');
+assert.equal(guided.K01, '1G00001k08P37M000');
+assert.equal(guided.K02, '1G001.5k08P37M000');
+assert.equal(trials.find(t => t.id === 'K01').compare, '1G01000108P37M000');
+assert.equal(trials.find(t => t.id === 'K02').compare, '1G01500108P37M000');
+for (let m = 1000; m <= 10000; m += 100) {
+  const field = kilometreField(m);
+  assert.equal(Number(field.slice(0, 5)) * 1000, m);
+  assert.equal(validateDiagnosticString(`1G${field}08P37M000`).length, 17);
+}
+for (const distance of [NaN, Infinity, -1, 999, 1001, 1050, 10100]) assert.throws(() => kilometreField(distance));
+for (const unverified of ['1G00001k08P37K000', '1G001.0k08P37M000', '1G001.5108P37M000', '1G00000k08P37M000', '1G00000100P00M000']) {
+  assert.throws(() => validateDiagnosticString(unverified));
+}
+assert.throws(() => directionTestPayload('ii'));
+assert.throws(() => directionTestPayload('i', '20'));
 assert.throws(() => validateDiagnosticString('1g01500108P37X000'));
 for (const invalid of ['1g00030100P37M000','1g00030113P37M000','1g00030108P60M000','1g00030108X37M000','1g00030108P37M00','1g00030108P37M000\n1B00000108P37M000']) {
   assert.throws(()=>validateDiagnosticString(invalid));

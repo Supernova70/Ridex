@@ -48,7 +48,7 @@ export default function BatteryOptimizationScreen() {
   const android = Platform.OS === 'android';
   return (
     <SetupScreen step="02 / BACKGROUND ACCESS" title="Keep your ride connected."
-      description={android ? 'Allow RideX to keep working when you lock your phone. Battery settings can help prevent Android from interrupting turn updates.' : 'This battery setting is specific to Android. You can continue without changing it.'}
+      description={android ? 'Keep turn updates running when your screen is locked.' : 'This battery setting is specific to Android. You can continue without changing it.'}
       onClose={close}
       footer={<>
         {android ? <><PrimaryButton label="Open battery settings" onPress={openSettings} />
@@ -56,10 +56,10 @@ export default function BatteryOptimizationScreen() {
           <SetupSkip label="Skip for now" onPress={close} /></> : <PrimaryButton label="Done" onPress={close} />}
       </>}
     >
-      <SetupRow index="01" title="Open RideX app info" description="The button below opens RideX’s Android settings page." />
+      <SetupRow index="01" title="Open RideX app info" description="Tap Open battery settings below." />
       <SetupRow index="02" title="Find Battery or Battery usage" description="Choose Unrestricted, Allow background activity, or Don’t optimize. The wording depends on your phone." />
-      <SetupRow index="03" title="Return to RideX" description="Confirm below after you change the setting. RideX cannot verify this choice automatically." />
-      <SetupNote>{configured ? 'You previously confirmed this setting. You can review it again if background updates stop.' : 'This helps background reliability, but some phones apply additional power-saving restrictions.'}</SetupNote>
+      <SetupRow index="03" title="Return to RideX" description="Confirm the change below. RideX can’t check it automatically." />
+      <SetupNote>{configured ? 'You previously confirmed this setting.' : 'This helps background reliability, but some phones apply additional power-saving restrictions.'}</SetupNote>
       {error ? <SetupNote error>{error}</SetupNote> : null}
     </SetupScreen>
   );

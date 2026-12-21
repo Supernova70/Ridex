@@ -25,6 +25,15 @@ assert.equal(maneuver({ text: 'बाएँ मुड़ें' }).dir, 'J');
 assert.equal(maneuver({ text: 'જમણે વળો' }).dir, 'G');
 assert.equal(maneuver({ text: 'You have arrived at your destination' }).dir, 'B');
 
+const mixed = maneuver({
+  locale: 'en-IN', title: ' १70\u200e मीटर ', text: 'Turn\t left onto માર્ગ',
+  subText: ' ૧2 min ', bigText: 'NH 48', summaryText: ' 10 km remaining ',
+});
+assert.equal(mixed.dir, 'J');
+assert.equal(mixed.distanceM, 170);
+assert.equal(mixed.etaAtMs, NOW + 12 * 60_000);
+assert.equal(mixed.instruction, '१70 मीटर · Turn left onto માર્ગ · ૧2 min · NH 48 · 10 km remaining');
+
 assert.equal(extractDistanceM('In 1.2 km'), 1200);
 assert.equal(extractDistanceM('Continue for 500 m'), 500);
 assert.equal(extractDistanceM('In 1 mi'), 1609);
@@ -38,6 +47,10 @@ assert.equal(new Date(eta).getMinutes(), 24);
 
 const durationEta = extractEtaAtMs('12 min remaining', NOW);
 assert.equal(durationEta, NOW + 12 * 60_000);
+for (const duration of ['१२ मिनट', '૧૨ મિનિટ']) {
+  assert.equal(extractEtaAtMs(duration, NOW), NOW + 12 * 60_000);
+}
+assert.equal(extractEtaAtMs('12 मिनटextra', NOW), undefined);
 
 assert.deepEqual(decodeGoogleMapsNotification({}, NOW), { ok: false, reason: 'empty' });
 assert.deepEqual(
@@ -82,10 +95,26 @@ for (const text of ['Towards Left Road', 'Continue Cafe', 'Road to turn left', '
 assert.equal(maneuver({text:'Turn right onto Sharp Left Road'}).dir,'G');
 assert.equal(maneuver({text:'Turn slightly left onto Right Road'}).dir,'v');
 assert.equal(maneuver({text:'Turn sharply right onto Left Road'}).dir,'p');
-assert.equal(decodeGoogleMapsNotification({title:'Turn left',text:'Turn right',bigText:'170 m'},NOW).ok,false);
+for (const [title, text] of [['Turn left', 'Turn right'], ['Turn left', 'જમણે વળો'], ['बाएँ मुड़ें', 'Turn right']]) {
+  assert.deepEqual(decodeGoogleMapsNotification({ title, text, bigText: '170 m' }, NOW),
+    { ok: false, reason: 'unrecognized' });
+}
 assert.equal(decodeGoogleMapsNotification({title:'Turn left',text:'NH 5 km Road',bigText:'12 km remaining'},NOW).reason,'missing-distance');
 assert.equal(decodeGoogleMapsNotification({title:'12 km remaining',text:'Turn left'},NOW).reason,'missing-distance');
 assert.equal(maneuver({title:'0 m',text:'Turn left'}).distanceM,0);
+for (const [title, text] of [
+  ['170 m, Turn left', 'જમણે વળો'],
+  ['170 m, Turn left', '170 m, Turn right'],
+  ['170 m', '900 m, Turn right'],
+  ['In 170 m, at the roundabout take exit 2', 'Turn left'],
+  ['Turn left', '१७० मीटर — दाएँ मुड़ें'],
+  ['170 m, Turn right', 'At the roundabout take exit 4'],
+]) {
+  for (const iconMask of [undefined, '1234'.repeat(144)]) {
+    assert.equal(decodeGoogleMapsNotification({ title, text, iconMask }, NOW).ok, false, title);
+  }
+}
+assert.equal(maneuver({title:'170 m, Turn left',text:'બાજુનો માર્ગ'}).dir, 'J');
 assert.equal(maneuver({text:'Turn left'}).etaAtMs,undefined,'Missing ETA must stay unknown');
 assert.equal(maneuver({title:'',text:'You have arrived at your destination'}).dir,'B');
 console.log('Reroute precedence, road-name isolation, zero distance and missing ETA passed');

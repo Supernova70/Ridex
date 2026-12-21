@@ -27,6 +27,8 @@ const TIMEOUT_MS = 8000;
 
 export interface RouteStep {
   maneuver: string;
+  /** First step of a subsequent leg, even when the provider omits "depart". */
+  via?: boolean;
   roundaboutExit?: number;
   instruction: string;
   name: string;
@@ -81,6 +83,24 @@ function uuid(): string {
 /** Strip HTML tags from OLA's html_instructions field. */
 function stripHtml(html: string): string {
   return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// Ola can send a string or an OSRM type/modifier pair. A modifier alone is
+// ambiguous (e.g. "right" could qualify a merge, fork, or turn).
+function routeManeuver(raw: string | { type?: unknown; modifier?: unknown } | null | undefined, describedExit?: number): string {
+  const type = typeof raw === 'string' ? raw : raw?.type;
+  if (typeof type !== 'string' || !type.trim()) {
+    return describedExit === undefined ? 'unknown' : 'roundabout';
+  }
+  const modifier = typeof raw === 'string' ? undefined : raw?.modifier;
+  if (modifier != null && typeof modifier !== 'string') return 'unknown';
+  return modifier?.trim() ? `${type.trim()}-${modifier.trim()}` : type.trim();
+}
+
+function fallbackInstruction(maneuver: string, name?: string): string {
+  if (maneuver === 'unknown') return name || 'Check route';
+  const action = maneuver.replace(/[-_]/g, ' ');
+  return name ? `${action} on ${name}` : action;
 }
 
 /**
@@ -168,7 +188,7 @@ function parseOlaRoute(route: any): PlannedRoute {
     for (const step of (leg.steps ?? [])) {
       // Instruction: prefer html_instructions (Google), fall back to name (OSRM)
       const rawInstr = step.html_instructions ?? step.instructions ?? step.instruction ?? '';
-      const instruction = stripHtml(rawInstr) || (step.name ? `Continue on ${step.name}` : 'Continue');
+      const instruction = stripHtml(rawInstr);
 
       // Location: Google uses start_location {lat,lng}, OSRM uses maneuver.location [lon,lat]
       const startLoc = step.start_location;
@@ -180,21 +200,20 @@ function parseOlaRoute(route: any): PlannedRoute {
       const distance = step.distance?.value ?? step.distance ?? 0;
       const duration = step.duration?.value ?? step.duration ?? 0;
 
-      // OSRM splits the direction across type="turn" and modifier="left".
-      const describedExit = readRoundaboutExit(instruction.trim());
-      const maneuver = typeof step.maneuver === 'string' && step.maneuver
-        ? step.maneuver
-        : [step.maneuver?.type, step.maneuver?.modifier].filter(Boolean).join('-') || (describedExit === undefined ? 'straight' : 'roundabout');
+      const describedExit = readRoundaboutExit(instruction);
+      const maneuver = routeManeuver(step.maneuver, describedExit);
 
       const roundaboutExit = step.maneuver?.exit ?? describedExit;
       // An arrival at a via point must not end the navigation session.
-      if (leg !== legs[legs.length - 1] && /arriv|destination/i.test(maneuver)) {
+      if (leg !== legs[legs.length - 1] && /^(?:arrive|arrival|destination|finish|waypoint)(?:[-_\s](?:left|right|straight))?$/i.test(maneuver)) {
         if (distance > 0) {
-          steps.push({ maneuver: 'straight', instruction: 'Continue to next stop', name: '', distance, duration, lat, lon });
+          steps.push({ maneuver: 'via', instruction: 'Continue to next stop', name: '', distance, duration, lat, lon });
         }
         continue;
       }
-      steps.push({ maneuver, roundaboutExit, instruction, name: step.name ?? '', distance, duration, lat, lon });
+      const via = leg !== legs[0] && step === leg.steps[0];
+      steps.push({ maneuver, via, roundaboutExit, instruction: instruction || fallbackInstruction(maneuver, step.name),
+        name: step.name ?? '', distance, duration, lat, lon });
     }
   }
 
@@ -343,15 +362,11 @@ function parseOsrmRoute(route: any): PlannedRoute {
   for (const leg of (route.legs ?? [])) {
     for (const step of (leg.steps ?? [])) {
       const loc = step.maneuver?.location;
-      const maneuver = [step.maneuver?.type, step.maneuver?.modifier]
-        .filter(Boolean)
-        .join('-') || 'straight';
+      const maneuver = routeManeuver(step.maneuver);
       steps.push({
         maneuver,
         roundaboutExit: step.maneuver?.exit,
-        instruction: step.name
-          ? `${maneuver} on ${step.name}`
-          : 'Continue',
+        instruction: fallbackInstruction(maneuver, step.name),
         name: step.name ?? '',
         distance: step.distance ?? 0,
         duration: step.duration ?? 0,

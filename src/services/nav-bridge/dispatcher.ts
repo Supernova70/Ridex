@@ -11,9 +11,10 @@
  */
 
 import { log } from '@/lib/log';
-import { isLoopRunning, sendNavFrameNow, startNavLoop, stopNavLoop } from '@/ble/loop';
+import { clearBridgeArrow, isLoopRunning, resetBridgeArrow, sendNavFrameNow, startNavLoop, stopNavLoop } from '@/ble/loop';
 import type { DirectionChar } from '@/ble/types';
 import { useConnection } from '@/state/connection';
+import { useRide } from '@/state/ride';
 import { useTelemetry } from '@/state/telemetry';
 import type { ParsedManeuver } from './parser';
 
@@ -26,6 +27,11 @@ let lastFrame = '';
 let dispatchGeneration = 0;
 let arrivalStopTimer: ReturnType<typeof setTimeout> | null = null;
 
+function ownsRide(): boolean {
+  const ride = useRide.getState();
+  return ride.isRecording && ride.navSource === 'google-maps';
+}
+
 function shouldDispatch(next: ParsedManeuver): boolean {
   const frame = `${applyDistanceVariant(next.dir, next.distanceM)}:${next.distanceM}:${Math.floor((next.etaAtMs ?? 0) / 60_000)}:${next.isUturn}:${next.roundaboutExit ?? ''}`;
   if (lastFrame === frame) return false;
@@ -34,6 +40,11 @@ function shouldDispatch(next: ParsedManeuver): boolean {
 }
 
 export function resetDispatchState(): void {
+  resetBridgeArrow();
+  resetManeuver();
+}
+
+function resetManeuver(): void {
   dispatchGeneration++;
   lastFrame = '';
   if (arrivalStopTimer) {
@@ -44,9 +55,15 @@ export function resetDispatchState(): void {
 
 /** An unknown/rerouting icon must not keep transmitting the previous arrow. */
 export function suspendDispatch(): void {
-  resetDispatchState();
+  const telemetry = useTelemetry.getState();
+  const owned = lastFrame && ownsRide() && telemetry.hasManeuver && telemetry.maneuverExpiresAt != null;
+  resetManeuver();
+  if (!owned) return;
+
   stopNavLoop();
   useTelemetry.setState({ hasManeuver: false, currentEtaAtMs: null, maneuverExpiresAt: 0 });
+
+  clearBridgeArrow(ownsRide);
 }
 
 // ─── Distance-variant helper ─────────────────────────────────────────────────
@@ -67,21 +84,25 @@ function applyDistanceVariant(base: DirectionChar, distanceM: number): Direction
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 export function dispatchManeuver(parsed: ParsedManeuver | null): void {
-  if (!parsed) return;
+  if (!parsed || !ownsRide()) return;
   // Identical fresh observations renew validity without extra immediate writes.
   useTelemetry.setState({ maneuverExpiresAt: (parsed.observedAtMs ?? Date.now()) + MANEUVER_FRESH_MS });
   if (!shouldDispatch(parsed)) return;
 
+  dispatchGeneration++;
   const etaAtMs = parsed.etaAtMs ?? null;
 
-  // Arrival — write arrow, then stop the ride after 3 seconds
+  // Arrival is a one-shot clear. With no ETA, clear only a previously sent
+  // arrow using its own ETA; keep the actual arrival telemetry unknown.
   if (parsed.dir === 'B') {
+    stopNavLoop();
     const dir: DirectionChar = 'B';
     useTelemetry.getState().setManeuver(dir, 0, etaAtMs, false);
 
-    const { isVirtual, status } = useConnection.getState();
-    if (!isVirtual && status === 'connected' && etaAtMs !== null) {
-      sendNavFrameNow(dir, 0, etaAtMs, false, 'arrival');
+    if (etaAtMs === null) {
+      clearBridgeArrow(ownsRide);
+    } else {
+      sendNavFrameNow('arrival');
     }
 
     log.info(TAG, 'Arrival detected — stopping ride in 3 s');
@@ -91,14 +112,13 @@ export function dispatchManeuver(parsed: ParsedManeuver | null): void {
       arrivalStopTimer = null;
       // Lazy import to avoid circular dependency
       import('@/state/nav-source').then(({ useNavSource }) => {
-        if (session === dispatchGeneration) return useNavSource.getState().stopGoogleMapsRide();
+        if (session === dispatchGeneration && ownsRide()) return useNavSource.getState().stopGoogleMapsRide();
       }).catch(error => log.error(TAG, 'Failed to stop after arrival', error));
     }, 3000);
     return;
   }
 
   if (arrivalStopTimer) {
-    dispatchGeneration++;
     clearTimeout(arrivalStopTimer);
     arrivalStopTimer = null;
   }
@@ -109,6 +129,14 @@ export function dispatchManeuver(parsed: ParsedManeuver | null): void {
   // 1. Update telemetry store (the BLE loop will pick this up at next tick)
   useTelemetry.getState().setManeuver(dir, parsed.distanceM, etaAtMs, parsed.isUturn, parsed.roundaboutExit);
 
+  // Keep phone guidance available, but never leave a previous turn on the
+  // bike while Maps omits the clock required for a replacement frame.
+  if (etaAtMs === null) {
+    stopNavLoop();
+    clearBridgeArrow(ownsRide);
+    return;
+  }
+
   // The loop intentionally starts only after the first validated maneuver, so
   // a newly-started ride can never transmit the telemetry defaults.
   if (!isLoopRunning()) startNavLoop();
@@ -118,8 +146,8 @@ export function dispatchManeuver(parsed: ParsedManeuver | null): void {
 
   // 2. Immediate write — bypass the loop tick wait
   const { isVirtual, status } = useConnection.getState();
-  if (!isVirtual && status === 'connected' && etaAtMs !== null) {
-    sendNavFrameNow(dir, parsed.distanceM, etaAtMs, parsed.isUturn, 'maneuver');
+  if (!isVirtual && status === 'connected') {
+    sendNavFrameNow('maneuver');
   } else if (isVirtual) {
     log.info(TAG, `[VIRTUAL] Would write: ${dir} @ ${parsed.distanceM} m`);
   }

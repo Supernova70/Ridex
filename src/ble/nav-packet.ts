@@ -9,12 +9,24 @@ const NEAR_MANEUVER_THRESHOLD_M = 200;
 
 export type EtaInput = Date | number;
 
+/** Parked diagnostics only. Avoid guessing how the stock app rounds a distance. */
+export function kilometreField(metres: number): string {
+  if (!Number.isInteger(metres) || metres < 1000 || metres > 10000 || metres % 100 !== 0) {
+    throw new Error('Use 1–10 km in exact 100 m steps');
+  }
+  const km = metres / 1000;
+  return (Number.isInteger(km) ? String(km) : km.toFixed(1)).padStart(5, '0') + 'k';
+}
+
 /** Accept only complete navigation frames, without surrounding LF bytes. */
 export function validateDiagnosticString(input: string): string {
   const payload = input.trim();
-  const match = /^1([A-Za-z])(\d{5})1(\d{2})([AP])(\d{2})([MK])(\d{3})$/.exec(payload);
-  if (!match || Number(match[3]) < 1 || Number(match[3]) > 12 || Number(match[5]) > 59) {
-    throw new Error('Use a 17-character ASCII nav packet, e.g. 1g00030108P37M000. Use one direction letter, five distance digits, hour 01–12, A/P, minute 00–59, M/K, and three suffix digits.');
+  const match = /^1[A-Za-z](\d{5}|\d{3}\.\d)([1k])(0[1-9]|1[0-2])[AP][0-5]\d([MK])\d{3}$/.exec(payload);
+  if (!match || (match[2] === '1' && match[1].includes('.'))) {
+    throw new Error('Use a 17-character ASCII nav packet, e.g. 1g00030108P37M000. Use a 12-hour clock and three suffix digits.');
+  }
+  if (match[2] === 'k' && (match[4] !== 'M' || kilometreField(Number(match[1]) * 1000) !== `${match[1]}k`)) {
+    throw new Error('Experimental km requires 00001k or 001.5k format and trailing M');
   }
   return payload;
 }
@@ -37,6 +49,26 @@ function formatEta(eta: EtaInput): { hour: string; period: 'A' | 'P'; minute: st
   };
 }
 
+/** Resolve the transmitted symbol without formatting a frame for diagnostics. */
+export function resolveWireDirection(
+  direction: DirectionChar,
+  distanceM: number,
+  isUturn = false,
+  roundaboutExit?: number,
+): string {
+  // Reuse the app's near/far threshold for blinking and steady basic arrows.
+  const near = Math.round(distanceM) < NEAR_MANEUVER_THRESHOLD_M;
+  if (direction === 'roundabout' && isSupportedRoundaboutExit(roundaboutExit)) {
+    return 'u';
+  }
+  return isUturn || direction === 'u' || direction === 'U' ? 'p'
+    : direction === 'i' || direction === 'I' ? (near ? 'g' : 'G')
+    : direction === 'j' || direction === 'J' ? (near ? 'i' : 'I')
+    : direction === 'g' || direction === 'G' ? (near ? 'j' : 'J')
+    : direction === 'fork-left' ? 'z'
+    : 'B';
+}
+
 export function buildNavString(
   direction: DirectionChar,
   distanceM: number,
@@ -44,19 +76,9 @@ export function buildNavString(
   isUturn = false,
   roundaboutExit?: number,
 ): string {
-  // Reuse the app's near/far threshold for blinking and steady basic arrows.
-  const near = Math.round(distanceM) < NEAR_MANEUVER_THRESHOLD_M;
-  if (direction === 'roundabout' && isSupportedRoundaboutExit(roundaboutExit)) {
-    return buildRawNavString('u', distanceM, eta, `0${roundaboutExit}0`);
-  }
-  const wire = isUturn || direction === 'u' || direction === 'U' ? 'p'
-    : direction === 'i' || direction === 'I' ? (near ? 'g' : 'G')
-    : direction === 'j' || direction === 'J' ? (near ? 'i' : 'I')
-    : direction === 'g' || direction === 'G' ? (near ? 'j' : 'J')
-    : direction === 'fork-left' ? 'z'
-    : 'B';
+  const wire = resolveWireDirection(direction, distanceM, isUturn, roundaboutExit);
   // Unsupported maneuvers clear guidance; never send a guessed arrow.
-  return buildRawNavString(wire, wire === 'B' ? 0 : distanceM, eta, '000');
+  return buildRawNavString(wire, wire === 'B' ? 0 : distanceM, eta, wire === 'u' ? `0${roundaboutExit}0` : '000');
 }
 
 export function isSupportedRoundaboutExit(exit: unknown): exit is number {
@@ -106,32 +128,36 @@ export function directionForManeuver(
   distanceM: number,
 ): { dir: DirectionChar; uturn: boolean } {
   const near = distanceM < NEAR_MANEUVER_THRESHOLD_M;
-  const normalized = maneuver.toLowerCase().replace(/[\s_]+/g, '-');
+  const normalized = typeof maneuver === 'string' ? maneuver.trim().toLowerCase().replace(/[\s_]+/g, '-') : '';
 
-  if (normalized.includes('roundabout') || normalized.includes('rotary')) {
-    const entry = /^(?:roundabout|rotary)(?:$|-)/.test(normalized) && !normalized.startsWith('roundabout-turn');
-    return { dir: entry ? 'roundabout' : 'C', uturn: false };
+  // Match whole provider maneuvers: e.g. a merge-left is not a turn-left.
+  // Only roundabout entries can use the encoder's independently checked exit.
+  if (/^(?:roundabout|rotary)(?:-straight|-(?:(?:slight|sharp)-)?(?:left|right))?$/.test(normalized)) {
+    return { dir: 'roundabout', uturn: false };
   }
-  if (/^fork-(?:slight-)?left$/.test(normalized)) return { dir: 'fork-left', uturn: false };
-  if (normalized.startsWith('fork-')) return { dir: 'C', uturn: false };
-  if (normalized.includes('recalculat')) return { dir: 'C', uturn: false };
-  if (normalized.includes('arriv') || normalized.includes('waypoint')) {
+  if (/^(?:fork-(?:slight-)?left|left-fork)$/.test(normalized)) return { dir: 'fork-left', uturn: false };
+  if (/^(?:arrive|arrival|destination|finish|waypoint)(?:-left|-right|-straight)?$/.test(normalized)) {
     return { dir: 'B', uturn: false };
   }
-  if (normalized.includes('uturn') || normalized.includes('u-turn')) {
+  if (/^(?:turn-|continue-|make-(?:a-)?)?u-?turn(?:-left|-right)?$/.test(normalized)) {
     return { dir: near ? 'u' : 'U', uturn: true };
   }
-  if (normalized.includes('sharp')) return { dir: 'p', uturn: false };
-  if (normalized.includes('slight-left') || normalized.includes('keep-left')) {
-    return { dir: 'v', uturn: false };
+  if (/^(?:straight|continue|depart|(?:go|continue|turn|depart|new-name)-straight)$/.test(normalized)) {
+    return { dir: near ? 'i' : 'I', uturn: false };
   }
-  if (normalized.includes('slight-right') || normalized.includes('keep-right')) {
-    return { dir: 'V', uturn: false };
-  }
-  if (normalized.includes('left')) return { dir: near ? 'j' : 'J', uturn: false };
-  if (normalized.includes('right')) return { dir: near ? 'g' : 'G', uturn: false };
 
-  return { dir: near ? 'i' : 'I', uturn: false };
+  const turn = /^(?:(?:turn|continue|end-of-road|new-name)-)?(?:(sharp|slight)-)?(left|right)$/.exec(normalized);
+  if (turn) {
+    const [, modifier, side] = turn;
+    if (modifier === 'sharp') return { dir: 'p', uturn: false };
+    if (modifier === 'slight') return { dir: side === 'left' ? 'v' : 'V', uturn: false };
+    if (side === 'left') return { dir: near ? 'j' : 'J', uturn: false };
+    return { dir: near ? 'g' : 'G', uturn: false };
+  }
+  if (normalized === 'keep-left') return { dir: 'v', uturn: false };
+  if (normalized === 'keep-right') return { dir: 'V', uturn: false };
+
+  return { dir: 'C', uturn: false };
 }
 
 export function buildUserPacket(name: string): number[] {

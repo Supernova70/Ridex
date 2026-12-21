@@ -6,6 +6,8 @@ import { StatusBar } from 'expo-status-bar';
 import { StyleSheet, View } from 'react-native';
 
 import { colors } from '@/theme';
+import { subscribeToLifecycle } from '@/ble/client';
+import { linkDiagnostics } from '@/ble/diagnostics';
 import { log } from '@/lib/log';
 import { useGoogleBridgeSetup } from '@/state/google-bridge-setup';
 import { useAppBootstrap } from '@/hooks/useAppBootstrap';
@@ -21,6 +23,7 @@ SplashScreen.setOptions({
 
 export default function RootLayout() {
   const { ready, shouldShowOnboarding } = useAppBootstrap();
+  useEffect(() => subscribeToLifecycle(event => linkDiagnostics.record(event)), []);
 
   // Hydrate google-bridge-setup persisted state at boot
   // (notificationGranted is NOT persisted — live-checked on each screen mount)

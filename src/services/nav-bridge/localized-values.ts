@@ -3,6 +3,8 @@ import { DISTANCE_UNITS } from './distance-units.ts';
 import { CLOCK_PERIODS } from './clock-periods.ts';
 const DIGIT_ZEROS = [48, 1632, 1776, 1984, 2406, 2534, 2662, 2790, 2918, 3046, 3174, 3302, 3430, 3558, 3664, 3792, 3872, 4160, 4240, 6112, 6160, 6470, 6608, 6784, 6800, 6992, 7088, 7232, 7248, 42528, 43216, 43264, 43472, 43504, 43600, 44016, 65296, 66720, 68912, 69734, 69872, 69942, 70096, 70384, 70736, 70864, 71248, 71360, 71472, 71904, 72016, 72784, 73040, 73120, 73552, 92768, 92864, 93008, 120782, 120792, 120802, 120812, 120822, 123200, 123632, 124144, 125264, 130032] as const;
 export function normalizeDigits(text: string): string {
+  // Latin-1 includes the field separator (·) but no decimal digits beyond 0–9.
+  if (!/[\u0100-\uffff]/.test(text)) return text;
   return text.replace(/\p{Decimal_Number}/gu, digit => {
     const code = digit.codePointAt(0)!;
     const zero = DIGIT_ZEROS.find(base => code >= base && code <= base + 9);

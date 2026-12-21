@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import * as packetCodec from '../src/ble/nav-packet.ts';
+import * as parser from '../src/services/nav-bridge/parser.ts';
 
 function harness(file, mocks) {
   const timers = new Map(); let timerId=0;
@@ -31,6 +32,7 @@ const native={
  addListener(event,callback){callbacks[event]=callback;return {remove(){if(event==='onNotificationRemoved')removalCleanups++;if(throwOnRemove&&event==='onNotificationReceived')throw Error('cleanup failure');}};},
 };
 const listener=harness('../src/services/nav-bridge/listener.ts',{
+ '@/ble/nav-packet':packetCodec,
  'expo-android-notification-listener-service':native,
  './dispatcher':{MANEUVER_FRESH_MS:90000,dispatchManeuver(){writes++;},resetDispatchState(){},suspendDispatch(){suspensions++;}},
  './parser':{decodeGoogleMapsNotification:n=>n.text==='unknown'?{ok:false,reason:'unknown-icon'}:{ok:true,maneuver:{dir:'J',distanceM:170,source:'icon'}}},
@@ -54,7 +56,8 @@ throwOnRemove=true;listener.api.stopBridge();assert.ok(removalCleanups>=2);asser
 let running=false,loopStops=0,updates=[],rideStops=0;
 const telemetry={hasManeuver:false,currentEtaAtMs:100000,setManeuver(...args){updates.push(args);telemetry.hasManeuver=true;}};
 const dispatcher=harness('../src/services/nav-bridge/dispatcher.ts',{
- '@/ble/loop':{isLoopRunning:()=>running,startNavLoop(){running=true;},stopNavLoop(){running=false;loopStops++;},sendNavFrameNow(){}},
+ '@/state/ride':{useRide:{getState:()=>({isRecording:true,navSource:'google-maps'})}},
+ '@/ble/loop':{isLoopRunning:()=>running,startNavLoop(){running=true;},stopNavLoop(){running=false;loopStops++;},sendNavFrameNow(){},resetBridgeArrow(){},clearBridgeArrow(){}},
  '@/state/connection':{useConnection:{getState:()=>({status:'connected',isVirtual:true})}},
  '@/state/telemetry':{useTelemetry:{getState:()=>telemetry,setState:next=>Object.assign(telemetry,next)}},
  '@/state/nav-source':{useNavSource:{getState:()=>({stopGoogleMapsRide:async()=>{rideStops++;}})}},
@@ -68,11 +71,14 @@ dispatcher.api.dispatchManeuver(maneuver);assert.equal(running,true);assert.equa
 dispatcher.api.dispatchManeuver({...maneuver,dir:'B'});assert.equal(dispatcher.timers.size,1);
 dispatcher.api.dispatchManeuver(maneuver);assert.equal(dispatcher.timers.size,0);assert.equal(rideStops,0);
 dispatcher.api.dispatchManeuver({...maneuver,dir:'B'});dispatcher.fire();dispatcher.api.resetDispatchState();await flush();assert.equal(rideStops,0);
+dispatcher.api.dispatchManeuver({...maneuver,dir:'B'});dispatcher.fire();
+dispatcher.api.dispatchManeuver(maneuver);await flush();
+assert.equal(rideStops,0,'Recovery cancels an arrival stop even after its timer fired');
 assert.ok(loopStops>0);
 console.log('Bridge lifecycle and dispatch regressions passed');
 // Actual Zustand action lifecycle with a tiny in-memory store seam.
 let recorderRelease=null,recorderPending=false,nativeStarts=0,activations=0,recorderStops=0;
-const create=initializer=>{let state;const get=()=>state;const set=patch=>{state={...state,...patch};};const hook=()=>state;state=initializer(set,get);hook.getState=get;return hook;};
+const create=initializer=>{let state;const get=()=>state;const set=patch=>{state={...state,...patch};};const hook=()=>state;state=initializer(set,get);hook.getState=get;hook.setState=set;return hook;};
 const bridgeStatus={lastNotificationAt:Date.now(),lastManeuverAt:Date.now()-180000,startedAt:Date.now()-180000};
 const source=harness('../src/state/nav-source.ts',{
  '@/services/nav-bridge/dispatcher':{suspendDispatch(){suspensions++;}},
@@ -179,7 +185,7 @@ const radio=harness('../src/ble/loop.ts',{
  '@/state/telemetry':{useTelemetry:{getState:()=>frame}},
 });
 const radioFrames=[];
-const send=()=>radio.api.sendNavFrameNow('J',170,120000,false,'maneuver');
+const send=()=>radio.api.sendNavFrameNow('maneuver');
 link.isVirtual=true;assert.equal(send(),false);await flush();assert.equal(physicalWrites,0);
 link.isVirtual=false;assert.equal(send(),true);frame.hasManeuver=false;
 await flush();assert.equal(physicalWrites,0,'Suspend before microtask prevents queued write');
@@ -193,6 +199,9 @@ releaseWrite();await flush();
 frame.maneuverExpiresAt=Date.now()-1;assert.equal(send(),false,'Expired guidance cannot replay on reconnect');
 frame.maneuverExpiresAt=Date.now()+90000;frame.currentEtaAtMs=null;
 send();await flush();assert.equal(physicalWrites,2,'Unknown ETA cannot fabricate a physical frame');
+frame.currentEtaAtMs=120000;frame.maneuverExpiresAt=null;
+radio.api.stopNavLoop();radio.api.startNavLoop();radio.fire();radio.api.stopNavLoop();
+await flush();assert.equal(physicalWrites,2,'Stopping before recorder cleanup cancels an already scheduled in-app tick');
 console.log('Virtual isolation, queued-stop protection, one in-flight write, latest frame, expiry and unknown ETA passed');
 
 let lifecycleCallback;
@@ -225,3 +234,151 @@ assert.deepEqual(diagnosticWrites,['1g00030108P37M000'],'One tap writes exactly 
 await assert.rejects(virtualStore.getState().sendCustomTest('0A 31 67'),/17-character/);
 assert.equal(diagnosticWrites.length,1,'Invalid input never reaches the radio');
 console.log('Late physical-radio callbacks cannot disconnect the virtual bike');
+
+// Notification -> real decoder, dispatcher, telemetry and BLE cadence -> wire.
+// Stop at the client boundary so the connection and loop guards are exercised.
+const wire=[];
+let onClear,onArrow;
+const bike={async writeNavPacket(...args){
+  const payload=packetCodec.buildNavString(...args);
+  wire.push(payload);
+  if(payload.startsWith('1B'))await onClear?.();
+  else await onArrow?.();
+}};
+const ride={isRecording:true,navSource:'google-maps'};
+const telemetryModule=harness('../src/state/telemetry.ts',{zustand:{create}}).api;
+const {useTelemetry}=telemetryModule;
+const deps={
+  '@/state/telemetry':telemetryModule,
+  '@/state/ride':{useRide:{getState:()=>ride}},
+  '@/ble/nav-packet':packetCodec,
+  '@/ble/client':bike,
+};
+const {useConnection}=harness('../src/state/connection.ts',{
+  ...deps,zustand:{create},'@/ble/client':{...bike,subscribeToLifecycle(){}},
+}).api;
+const connected={status:'connected',deviceId:'bike',isVirtual:false};
+useConnection.setState(connected);
+deps['@/state/connection']={useConnection};
+const cadence=harness('../src/ble/loop.ts',deps);
+const maps=harness('../src/services/nav-bridge/dispatcher.ts',{...deps,'@/ble/loop':cadence.api});
+const bridge=harness('../src/services/nav-bridge/listener.ts',{
+  ...deps,'expo-android-notification-listener-service':native,
+  './dispatcher':maps.api,'./parser':parser,
+  './icon-recognizer':{iconRecognizer:{reset(){},installReferences(){return 0;}}},
+}).api;
+const start=async()=>{await bridge.startBridge();bridge.activateBridge();};
+let stamp=0;
+const notify=(text='Turn left',extra={})=>post({postTime:++stamp,title:'170 m',text,subText:'ETA 6:24 PM',...extra});
+const left='1i00170106P24M000',clear='1B00000106P24M000';
+await start();
+notify('Rerouting...');await flush();assert.deepEqual(wire,[],'No clear before Maps guidance');
+notify();await flush();assert.deepEqual(wire,[left]);
+useTelemetry.getState().setSpeed(32);
+const tick=[...cadence.timers.values()][0];
+tick(); // An old arrow is queued but has not yet reached the radio.
+notify('Rerouting...',{subText:''});
+notify('Rerouting...');notify('Unknown');
+await flush();
+assert.deepEqual(wire,[left,clear],'One clear, with the actual last ETA, replaces queued refresh');
+assert.equal(useTelemetry.getState().hasManeuver,false);
+assert.equal(useTelemetry.getState().currentEtaAtMs,null);
+assert.equal(useTelemetry.getState().currentSpeedKmh,32);
+assert.equal(cadence.api.isLoopRunning(),false);
+tick();await flush();assert.deepEqual(wire,[left,clear]);
+notify();await flush();assert.deepEqual(wire,[left,clear,left],'Identical fresh maneuver resumes immediately');
+notify('Unknown',{postTime:1});await flush();assert.equal(cadence.api.isLoopRunning(),true);
+let rejectClear;
+onClear=()=>new Promise((_,reject)=>{rejectClear=reject;});
+notify('At the roundabout take exit 4');await flush();notify('Unknown');await flush();
+assert.deepEqual(wire,[left,clear,left,clear],'Repeated failures cannot queue duplicate clears');
+notify();await flush();assert.equal(wire.at(-1),clear,'Recovery waits for the in-flight clear');
+rejectClear(Error('Write failed'));await flush();
+assert.equal(wire.at(-1),left,'Late clear failure cannot tear down recovered guidance');
+assert.equal(cadence.api.isLoopRunning(),true);
+onClear=undefined;
+notify('Keep right at the fork');await flush();
+assert.equal(bridge.getBridgeHealth().phase,'unsupported');
+assert.equal(cadence.api.isLoopRunning(),false,'Encoder fallback must not become a repeating clear');
+notify('Unknown');await flush();assert.deepEqual(wire,[left,clear,left,clear,left,clear]);
+const previousPost=callbacks.onNotificationReceived;
+bridge.stopBridge();await start();notify();await flush();
+previousPost({packageName:'com.google.android.apps.maps',category:'navigation',postTime:999,text:'Unknown'});
+await flush();assert.equal(wire.at(-1),left,'An old listener cannot clear the new session');
+ride.navSource='ola';
+useTelemetry.getState().setManeuver('G',300,120000,false);
+notify('Unknown');bridge.stopBridge();await flush();
+assert.equal(useTelemetry.getState().currentDirection,'G');assert.equal(useTelemetry.getState().hasManeuver,true);
+assert.equal(cadence.api.isLoopRunning(),true,'A different owner keeps its loop');
+assert.equal(wire.at(-1),left);
+cadence.api.stopNavLoop();useTelemetry.getState().reset();ride.navSource='google-maps';
+await start();
+for(const changed of [{isVirtual:true},{status:'disconnected'},{deviceId:'other'},{linkGeneration:2}]){
+  notify();await flush();const count=wire.length;
+  useConnection.setState(changed);notify('Unknown');await flush();
+  useConnection.setState(connected);notify('Unknown');await flush();
+  assert.equal(wire.length,count,'No clear on virtual, disconnected or replacement bike, or later replay');
+}
+const count=wire.length;
+notify('Turn left',{subText:''});await flush();notify('Unknown');await flush();
+assert.equal(wire.length,count,'No fabricated ETA for an unsent maneuver');
+
+wire.length=0;
+useConnection.setState({status:'disconnected',deviceId:null});
+notify();await flush();assert.deepEqual(wire,[]);
+useConnection.setState(connected);
+const reconnectTick=[...cadence.timers.values()][0];
+reconnectTick();await flush();assert.deepEqual(wire,[left]);
+notify('Unknown');await flush();
+assert.deepEqual(wire,[left,clear],'Cadence-only arrow on reconnect owns a clear');
+
+wire.length=0;
+notify();await flush();
+notify('Turn right',{subText:''});await flush();
+assert.deepEqual(wire,[left,clear],'Losing ETA must retire the old direction immediately');
+assert.equal(cadence.api.isLoopRunning(),false,'No idle timer while ETA is unknown');
+notify('Turn right',{subText:''});await flush();
+assert.deepEqual(wire,[left,clear],'Repeated missing ETA does not retransmit the clear');
+notify();await flush();
+assert.equal(cadence.api.isLoopRunning(),true);
+assert.deepEqual(wire,[left,clear,left],'Restoring ETA resumes writes immediately');
+wire.length=0;
+notify('Turn right',{subText:''});notify();await flush();
+assert.deepEqual(wire,[left],'A newer valid observation supersedes a pending missing-ETA clear');
+notify('You have arrived at your destination',{subText:''});await flush();
+assert.equal(useTelemetry.getState().currentEtaAtMs,null);
+assert.equal(cadence.api.isLoopRunning(),false);
+assert.equal(maps.timers.size,1,'Arrival still schedules the ride stop');
+notify('Unknown');await flush();assert.equal(maps.timers.size,0);
+assert.deepEqual(wire,[left,clear],'No-ETA arrival clears once using the last transmitted ETA');
+notify();await flush();assert.deepEqual(wire,[left,clear,left]);
+
+// Block the native arrow write while suspension, recovery or restart occurs.
+const busyArrow=async()=>{
+  wire.length=0;
+  let release;
+  onArrow=()=>new Promise(resolve=>{release=resolve;});
+  const refresh=[...cadence.timers.values()][0];
+  refresh();await flush();onArrow=undefined;
+  notify('Rerouting...');notify('Unknown');await flush();
+  assert.deepEqual(wire,[left],'A busy radio cannot start a parallel clear');
+  return release;
+};
+let finish=await busyArrow();
+finish();await flush();assert.deepEqual(wire,[left,clear],'One clear follows the in-flight arrow');
+notify();await flush();
+finish=await busyArrow();
+notify('Turn right');await flush();assert.deepEqual(wire,[left]);
+finish();await flush();assert.deepEqual(wire,[left,'1j00170106P24M000'],'Recovery supersedes a waiting clear');
+notify();await flush();
+finish=await busyArrow();
+ride.navSource='ola';finish();await flush();
+assert.deepEqual(wire,[left],'A waiting clear cannot run after ownership changes');
+ride.navSource='google-maps';notify();await flush();
+finish=await busyArrow();
+bridge.stopBridge();await start();finish();await flush();
+assert.deepEqual(wire,[left],'Queued clear cannot cross a bridge restart, even while waiting for guidance');
+notify();await flush();notify('You have arrived at your destination');await flush();
+notify('Unknown');await flush();assert.deepEqual(wire,[left,left,clear],'An arrival with ETA already cleared the bike');
+bridge.stopBridge();
+console.log('Maps suspension, one-shot wire clear, owner isolation and recovery passed');

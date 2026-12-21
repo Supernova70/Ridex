@@ -11,6 +11,8 @@ const TAG = 'ConnectionStore';
 const WRITE_FAILURE_THRESHOLD = 5;
 
 type ConnectionStoreState = {
+  linkGeneration: number;
+  reconnectAttempt: number;
   status: ConnectionStatus;
   deviceName: string | null;
   deviceId: string | null;
@@ -51,6 +53,7 @@ function resetConnectionState() {
   scanDevices.clear();
   return {
     status: 'idle' as ConnectionStatus,
+    reconnectAttempt: 0,
     deviceName: null,
     deviceId: null,
     rssi: null,
@@ -83,18 +86,19 @@ function ensureLifecycleSubscription(set: (partial: Partial<ConnectionStoreState
     // the virtual connection used for bridge field testing.
     if (useConnection.getState().isVirtual) return;
     switch (event.type) {
+      case 'reconnectScheduled':
+        set({ reconnectAttempt: event.attempt });
+        return;
+      case 'reconnectStopped':
+        set({ reconnectAttempt: 0 });
+        return;
       case 'scanStarted': {
         scanDevices.clear();
         set({ status: 'scanning', devices: [], scanError: null });
         return;
       }
       case 'scanStopped': {
-        const { deviceId, isVirtual, status } = useConnection.getState();
-        set({ status: deviceId && !isVirtual ? status : 'idle' });
-        return;
-      }
-      case 'deviceDiscovered': {
-        upsertScannedDevice(event.device, set);
+        if (useConnection.getState().status === 'scanning') set({ status: 'idle' });
         return;
       }
       case 'connectStarted': {
@@ -104,6 +108,7 @@ function ensureLifecycleSubscription(set: (partial: Partial<ConnectionStoreState
       case 'connected': {
         scanDevices.clear();
         set({
+          linkGeneration: useConnection.getState().linkGeneration + 1,
           status: 'connected',
           deviceName: event.device.name ?? event.device.localName ?? 'Unknown',
           deviceId: event.device.id,
@@ -156,6 +161,8 @@ export const useConnection = create<ConnectionStoreState>((set, get) => {
   ensureLifecycleSubscription(set);
 
   return {
+    linkGeneration: 0,
+    reconnectAttempt: 0,
     status: 'idle',
     deviceName: null,
     deviceId: null,
@@ -166,9 +173,12 @@ export const useConnection = create<ConnectionStoreState>((set, get) => {
     writeDegraded: false,
 
     setVirtual: (virtual: boolean) => {
+      if (get().isVirtual === virtual) return;
       if (virtual) {
         scanDevices.clear();
         set({
+          linkGeneration: get().linkGeneration + 1,
+          reconnectAttempt: 0,
           isVirtual: true,
           status: 'connected',
           deviceName: 'VIRTUAL BIKE',
@@ -178,7 +188,6 @@ export const useConnection = create<ConnectionStoreState>((set, get) => {
           scanError: null,
           writeDegraded: false,
         });
-        void ble.stopScan();
         ble.disconnect().catch(error => log.warn(TAG, 'Real connection cleanup failed in virtual mode', error));
         log.info(TAG, 'Switched to virtual mode');
         return;
@@ -192,8 +201,9 @@ export const useConnection = create<ConnectionStoreState>((set, get) => {
     },
 
     startScan: () => {
-      const { isVirtual } = get();
-      if (isVirtual) return;
+      // An auto-reconnect may finish between opening the scan screen and mount.
+      const { isVirtual, status } = get();
+      if (isVirtual || status === 'connected') return;
 
       void ble.startScan(
         (device) => {

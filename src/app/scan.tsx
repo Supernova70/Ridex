@@ -83,6 +83,7 @@ export default function ScanScreen() {
   const mounted = useRef(false);
   const connecting = useRef(false);
   const isScanning = status === 'scanning';
+  const linked = status === 'connected';
   const busy = selectedId !== null || status === 'connecting';
 
   useEffect(() => {
@@ -114,7 +115,7 @@ export default function ScanScreen() {
     <DeviceRow device={item} busy={busy} selected={item.id === selectedId} onConnect={handleConnect} />
   ), [busy, selectedId, handleConnect]);
 
-  const statusText = isVirtual ? 'Virtual bike mode' : busy ? 'Connecting to your bike…'
+  const statusText = isVirtual ? 'Virtual bike mode' : linked ? 'Bike connected' : busy ? 'Connecting to your bike…'
     : scanError ? 'Connection needs attention' : isScanning ? 'Searching nearby…'
       : devices.length ? 'Scan complete' : 'No bike found yet';
 
@@ -137,7 +138,7 @@ export default function ScanScreen() {
         contentContainerStyle={styles.content}
         ListHeaderComponent={
           <View>
-            <Text style={styles.title}>Find your bike.</Text>
+            <Text style={styles.title}>{linked ? 'Your bike is linked.' : 'Find your bike.'}</Text>
             <Text style={styles.subtitle}>Your next ride starts here.</Text>
             <DiscoveryArtwork scanning={isScanning} />
             <View style={styles.statusRow} accessibilityLiveRegion="polite">
@@ -147,16 +148,17 @@ export default function ScanScreen() {
             </View>
             <Text style={styles.help}>
               {isVirtual ? 'Switch off virtual bike mode in Settings to discover your motorcycle.'
+                : linked ? 'Disconnect in Settings before scanning for another bike.'
                 : 'Turn on the ignition and keep your phone near the motorcycle.'}
             </Text>
             {scanError ? <Text accessibilityRole="alert" style={styles.error}>{scanError}</Text> : null}
-            <View style={styles.listHeading}>
+            {!linked && <View style={styles.listHeading}>
               <Text style={styles.listTitle}>Available bikes</Text>
               <Text style={styles.count}>{devices.length.toString().padStart(2, '0')}</Text>
-            </View>
+            </View>}
           </View>
         }
-        ListEmptyComponent={
+        ListEmptyComponent={linked ? null :
           <View style={styles.empty}>
             <Text style={styles.emptyTitle}>{isScanning ? 'Listening for your cluster' : 'Your bike will appear here'}</Text>
             <Text style={styles.emptyBody}>Look for the name starting with ADJS1_. Select it to connect.</Text>
@@ -165,10 +167,10 @@ export default function ScanScreen() {
       />
       <View style={styles.footer}>
         <PrimaryButton
-          label={isVirtual ? 'Open Settings' : busy ? 'Connecting…' : isScanning ? 'Stop scanning' : 'Scan again'}
+          label={linked ? 'Open Settings' : busy ? 'Connecting…' : isScanning ? 'Stop scanning' : 'Scan again'}
           variant={isScanning ? 'outline' : 'primary'}
           disabled={busy}
-          onPress={isVirtual ? () => router.replace('/(tabs)/settings') : isScanning ? stopScan : startScan}
+          onPress={linked ? () => router.replace('/(tabs)/settings') : isScanning ? stopScan : startScan}
         />
         <Text style={styles.footerNote}>Keep the bike stationary while connecting.</Text>
       </View>

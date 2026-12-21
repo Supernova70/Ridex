@@ -31,11 +31,13 @@ let saved=0,failSave=false,releaseCheckpoint;
 const storage={checkpointRide:async()=>{await new Promise(resolve=>{releaseCheckpoint=resolve;});},saveRide:async()=>{if(failSave)throw Error('disk full');saved++;}};
 const ride=load('../src/state/ride.ts',{'zustand':{create},'@/lib/log':{log:logger},'@/services/storage-rides':storage}).useRide;
 ride.getState().startRide('none');const now=Date.now();
-ride.getState().recordGpsPoint(22,73,5,now,5);ride.getState().recordGpsPoint(22.0001,73,5,now+1000,5);
+assert.equal(ride.getState().recordGpsPoint(22,73,5,now,5), true);
+assert.equal(ride.getState().recordGpsPoint(22.0001,73,5,now+1000,5), true);
 assert.equal(ride.getState().getGpsTrace().length,2);assert.ok(ride.getState().distanceM>10);
-ride.getState().recordGpsPoint(22.0002,73,5,now,5); // batched duplicate
-ride.getState().recordGpsPoint(23,74,1000,now+2000,5); // impossible jump
-ride.getState().recordGpsPoint(22.0002,73,5,now+2000,100); // inaccurate
+assert.equal(ride.getState().recordGpsPoint(22.0002,73,5,now,5), false, 'batched duplicate');
+assert.equal(ride.getState().recordGpsPoint(23,74,1000,now+2000,5), false, 'impossible jump');
+assert.equal(ride.getState().recordGpsPoint(22.0002,73,5,now+2000,100), false, 'inaccurate');
+assert.equal(ride.getState().recordGpsPoint(22.0002,73,5,NaN,5), false, 'invalid timestamp');
 assert.equal(ride.getState().getGpsTrace().length,2);
 console.log('Screen-off location task and GPS filtering regressions passed');
 const checkpoint=ride.getState().checkpoint();
@@ -67,10 +69,10 @@ let recorderCallback,navReads=0,recordedFixes=0;
 const recorder=load('../src/services/ride-recorder.ts',{
  '@/lib/log':{log:logger},
  '@/platform/ride-location':{async startRideLocation(profile,callback){recorderCallback=callback;},async stopRideLocation(){}},
- '@/ble/nav-packet':{directionForManeuver(){throw Error('Logging must not publish in-app route directions');}},
+ '@/services/route-progress':{createRouteProgress(){throw Error('Logging must not track an in-app route');}},
  '@/services/geocoding':{setSearchOrigin(){}},
  '@/state/navigation':{useNavigation:{getState(){navReads++;throw Error('Logging must not inspect old route');}}},
- '@/state/ride':{useRide:{getState:()=>({isRecording:true,recordGpsPoint(){recordedFixes++;},async checkpoint(){}})}},
+ '@/state/ride':{useRide:{getState:()=>({isRecording:true,recordGpsPoint(){recordedFixes++;return true;},async checkpoint(){}})}},
  '@/state/telemetry':{useTelemetry:{getState:()=>({setSpeed(){}})}},
 });
 await recorder.startRecorder('logging');

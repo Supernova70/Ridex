@@ -1,5 +1,5 @@
 import { router, useFocusEffect } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
@@ -14,6 +14,9 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { getCurrentIntervalMs, setNavLoopInterval } from '@/ble/loop';
+import { baselinePayload, DIRECTION_CLEAR_PACKET, DIRECTION_TEST_GROUPS, directionTestPayload } from '@/ble/direction-diagnostics';
+import DirectionLab, { recordDirectionSend } from '@/components/DirectionLab';
+import LinkInspector from '@/components/LinkInspector';
 import type { DirectionChar } from '@/ble/types';
 import AppHeader from '@/components/AppHeader';
 import Icon from '@/components/Icon';
@@ -27,6 +30,7 @@ import {
 import { useConnection } from '@/state/connection';
 import { useGoogleBridgeSetup } from '@/state/google-bridge-setup';
 import { useNavSource, type NavMode } from '@/state/nav-source';
+import { useNavigation } from '@/state/navigation';
 import { useSettingsStore } from '@/state/settings';
 import { mapStyles, type MapStyle } from '@/services/map-style';
 import { useUpdater } from '@/state/updater';
@@ -79,31 +83,11 @@ const DIRECTION_TESTS: {
   { label: 'RIGHT', direction: 'g', distanceM: 30 },
   { label: 'U-TURN', direction: 'u', distanceM: 30, isUturn: true },
   { label: 'CLEAR', direction: 'B', distanceM: 0 },
-  ...(['i', 'I', 'j', 'J', 'g', 'G', 'u', 'U', 'p', 'v', 'V', 'z', 'Z'] as DirectionChar[])
-    .map(direction => ({ label: `RAW ${direction} / 000`, direction, distanceM: 30, rawSuffix: '000' })),
-  ...['010', '020', '030'].map(rawSuffix => ({ label: `RAW u / ${rawSuffix}`, direction: 'u' as DirectionChar, distanceM: 30, rawSuffix })),
   ...[0, 50, 199, 200, 500, 999, 1000, 1500].map(distanceM => ({ label: `DIST ${distanceM} m`, direction: 'g' as DirectionChar, distanceM, rawSuffix: '000' })),
   ...[0, 12, 20].map(etaHour => ({ label: `ETA ${etaHour}:07`, direction: 'g' as DirectionChar, distanceM: 30, rawSuffix: '000', etaHour })),
 ];
 
 const PACKET_EXPERIMENTS = [
-  {
-    title: 'DIRECTION DISCOVERY',
-    help: 'Compare shapes and blinking at 30 m. e was found in an older capture. Other letters here are unverified candidates.',
-    tests: ['e', 'E', 'P', 'x', 'X', 'w', 'W', 'y', 'Y'].map(code => ({
-      label: `RAW ${code} / 000`, payload: `1${code}00030108P37M000`,
-    })),
-  },
-  {
-    title: 'ROUNDABOUT AND SUFFIX',
-    help: 'Compare the exit digit and arrow shape. Clear between cases. Values beyond exit 3 are unverified.',
-    tests: [
-      ...['u', 'U', 'v', 'V'].flatMap(code => ['000', '010', '020', '030', '040'].map(suffix => ({
-        label: `${code} / ${suffix}`, payload: `1${code}00030108P37M${suffix}`,
-      }))),
-      ...['000', '001', '010', '100'].map(suffix => ({ label: `i / ${suffix}`, payload: `1i00030108P37M${suffix}` })),
-    ],
-  },
   {
     title: 'DISTANCE AND UNIT EXPERIMENTS',
     help: 'Record the number, decimal point and m/km label. M packets use the existing format. K is an unverified unit hypothesis. The number is a raw field value.',
@@ -508,12 +492,13 @@ function UpdateCard() {
 
 export default function SettingsScreen() {
   const connStatus = useConnection((s) => s.status);
+  const reconnectAttempt = useConnection((s) => s.reconnectAttempt);
   const deviceName = useConnection((s) => s.deviceName);
+  const deviceId = useConnection((s) => s.deviceId);
+  const linkGeneration = useConnection((s) => s.linkGeneration);
   const isVirtual = useConnection((s) => s.isVirtual);
   const rssi = useConnection((s) => s.rssi);
   const setVirtual = useConnection((s) => s.setVirtual);
-  const sendTestPacket = useConnection((s) => s.sendTestPacket);
-  const sendDirectionTest = useConnection((s) => s.sendDirectionTest);
   const disconnect = useConnection((s) => s.disconnect);
 
   const navMode = useNavSource((s) => s.mode);
@@ -530,75 +515,94 @@ export default function SettingsScreen() {
   const [showStyles, setShowStyles] = useState(false);
 
   const [showProtocol, setShowProtocol] = useState(false);
-  const [customPacket, setCustomPacket] = useState('1g00030108P37M000');
+  const [packetTab, setPacketTab] = useState<'Guided' | 'Directions' | 'Other tests'>('Guided');
+  const [showOtherLetters, setShowOtherLetters] = useState(false);
+  const [showResults, setShowResults] = useState(false);
+  const [customPacket, setCustomPacket] = useState(() => directionTestPayload('g'));
   const [customSending, setCustomSending] = useState(false);
-  const [lastCustomPacket, setLastCustomPacket] = useState('');
+  const customSendLock = useRef<'preview' | 'sending' | null>(null);
+  const [lastTest, setLastTest] = useState<{ generation: number; result: string } | null>(null);
+  const currentTest = lastTest?.generation === linkGeneration ? lastTest : null;
   const appVersion = useUpdater((s) => s.currentVersion);
 
   const isConnected = connStatus === 'connected';
+  useLayoutEffect(() => {
+    // A reconnect to the same device still starts a new test session.
+    recordDirectionSend(null, false);
+  }, [isConnected, linkGeneration]);
 
-  const handleCustomPacket = async (input = customPacket, label = 'Custom packet') => {
-    if (customSending) return;
+  const handleCustomPacket = async (input: string, label: string) => {
+    if (customSendLock.current !== 'preview') return;
+    customSendLock.current = 'sending';
     setCustomSending(true);
     try {
-      const payload = await useConnection.getState().sendCustomTest(input);
+      const connection = useConnection.getState();
+      if (connection.status !== 'connected' || connection.isVirtual !== isVirtual ||
+          connection.deviceId !== deviceId || connection.linkGeneration !== linkGeneration) {
+        throw new Error('Connection changed. Preview the packet again.');
+      }
+      if (useRide.getState().isRecording || useNavSource.getState().isGoogleMapsRiding ||
+          useNavigation.getState().status === 'active') {
+        throw new Error('End your ride before testing packets.');
+      }
+      const payload = await connection.sendCustomTest(input);
+      const current = useConnection.getState();
+      if (current.status !== 'connected' || current.linkGeneration !== linkGeneration) {
+        throw new Error('Connection interrupted. Check the dash before repeating.');
+      }
       const hex = [10, ...Array.from(payload, c => c.charCodeAt(0)), 10]
         .map(byte => byte.toString(16).padStart(2, '0')).join(' ');
-      const result = `${isVirtual ? 'VIRTUAL — not sent' : 'SENT ONCE'}\n${label}\n${payload}\nHEX ${hex}`;
-      setLastCustomPacket(result);
+      const result = `${connection.isVirtual ? 'VIRTUAL — not sent' : 'SENT ONCE'}\n${label}\n${payload}\nHEX ${hex}`;
+      recordDirectionSend(payload, connection.isVirtual);
+      setLastTest({ generation: linkGeneration, result });
       Alert.alert(label, result);
     } catch (error) {
+      recordDirectionSend(null, false);
+      setLastTest(null);
       Alert.alert('Custom packet', error instanceof Error ? error.message : 'Packet could not be sent');
     } finally {
+      customSendLock.current = null;
       setCustomSending(false);
     }
   };
 
-  const openScan = useCallback(() => router.push('/scan'), []);
+  const previewPacket = (label: string, payload: string) => {
+    if (customSendLock.current) return;
+    customSendLock.current = 'preview';
+    const cancel = () => {
+      if (customSendLock.current === 'preview') customSendLock.current = null;
+    };
+    const message = payload[7] === 'k' ? `${payload}\n\nExperimental kilometre format. Parked testing only.` : payload;
+    Alert.alert(label, message, [
+      { text: 'Cancel', style: 'cancel', onPress: cancel },
+      { text: isVirtual ? 'Preview virtually' : 'Send once', onPress: () => void handleCustomPacket(payload, label) },
+    ], { cancelable: true, onDismiss: cancel });
+  };
 
-  const handleSendTestPacket = useCallback(async () => {
-    if (connStatus !== 'connected') return;
-    try {
-      await sendTestPacket();
-      Alert.alert(
-        'Test packet',
-        isVirtual
-          ? 'Virtual mode logged the packet — nothing was written over BLE.'
-          : 'Straight-ahead packet written over BLE. Check the logs to confirm.',
-      );
-    } catch (e) {
-      log.error(TAG, 'Test packet failed', e);
-      Alert.alert('Test packet', 'Could not send — check the logs.');
-    }
-  }, [connStatus, isVirtual, sendTestPacket]);
+  const directionChip = (code: string, suffix: string) => (
+    <Pressable
+      key={code}
+      accessibilityRole="button"
+      accessibilityLabel={`Preview ${code === code.toUpperCase() ? 'uppercase' : 'lowercase'} ${code}, suffix ${suffix}`}
+      disabled={customSending}
+      onPress={() => previewPacket(`RAW ${code} / ${suffix}`, directionTestPayload(code, suffix))}
+      style={({ pressed }) => [styles.rateChip, styles.directionCase, pressed && styles.rateChipPressed]}
+    >
+      <Text style={styles.rateChipLabel}>{code}</Text>
+    </Pressable>
+  );
+
+  const openScan = useCallback(() => router.push('/scan'), []);
 
   const handleDisconnect = useCallback(() => {
     disconnect().catch((e) => log.error(TAG, 'Disconnect failed', e));
   }, [disconnect]);
 
-  const handleDirectionTest = useCallback(async (
-    direction: DirectionChar,
-    distanceM: number,
-    isUturn = false,
-    rawSuffix?: string,
-    etaHour?: number,
-  ) => {
-    try {
-      const payload = await sendDirectionTest(direction, distanceM, isUturn, rawSuffix, etaHour);
-      const hex = [10, ...Array.from(payload, c => c.charCodeAt(0)), 10]
-        .map(byte => byte.toString(16).padStart(2, '0')).join(' ');
-      Alert.alert(isVirtual ? 'Virtual packet — not transmitted' : 'One packet sent', `${payload}\n\nHEX: ${hex}\n\nRecord the symbol, distance, ETA, and whether it blinks. This test does not repeat at the selected BLE rate.`);
-    } catch (e) {
-      log.error(TAG, 'Direction test failed', e);
-      Alert.alert('Direction test', e instanceof Error ? e.message : 'BLE write failed — check the connection and logs.');
-    }
-  }, [sendDirectionTest, isVirtual]);
-
   const statusText = isConnected
     ? isVirtual
       ? 'VIRTUAL BIKE'
       : (deviceName ?? 'CONNECTED')
-    : 'Not connected';
+    : reconnectAttempt ? 'Reconnecting' : 'Not connected';
   const statusDotColor = isConnected
     ? isVirtual
       ? colors.primary
@@ -614,7 +618,7 @@ export default function SettingsScreen() {
     ? isVirtual
       ? 'Hero Xtreme 125R · simulated cluster'
       : 'Hero Xtreme 125R · linked over BLE'
-    : 'Hero Xtreme 125R · not connected';
+    : reconnectAttempt ? `Trying to restore the link · Attempt ${reconnectAttempt}` : 'Hero Xtreme 125R · not connected';
 
   const showRssi = isConnected && !isVirtual && rssi !== null;
   const rssiText = showRssi ? `${rssi} DBM` : '—';
@@ -635,12 +639,48 @@ export default function SettingsScreen() {
         </View>
 
         <View style={styles.group}>
-          <SectionLabel>01 / BIKE CONNECTION</SectionLabel>
+          <SectionLabel>01 / NAVIGATION SOURCE</SectionLabel>
+          <View style={styles.navCard}>
+            <View style={styles.segTrack}>
+              {NAV_SEGMENTS.map((seg) => {
+                const active = navMode === seg.mode;
+                return (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    key={seg.mode}
+                    onPress={() => {
+                      if (useRide.getState().isRecording) {
+                        Alert.alert('Ride in progress', 'Stop and save your ride before changing navigation mode.');
+                        return;
+                      }
+                      void setMode(seg.mode);
+                    }}
+                    style={({ pressed }) => [
+                      styles.segment,
+                      active && styles.segmentActive,
+                      pressed && !active && styles.segmentPressed,
+                    ]}
+                  >
+                    <Text style={[styles.segmentLabel, active && styles.segmentLabelActive]}>
+                      {seg.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text style={styles.segDescription}>{NAV_DESCRIPTION[navMode]}</Text>
+          </View>
+          {navMode === 'google-maps' && <BridgeStatusCard />}
+        </View>
+
+        <View style={styles.group}>
+          <SectionLabel>02 / BIKE CONNECTION</SectionLabel>
           <View style={styles.card}>
             <SettingRow
-              accessibilityLabel="Connection status — scan for a bike"
+              accessibilityLabel={isConnected || reconnectAttempt ? statusText : 'Connection status — scan for a bike'}
               label="Connection"
-              onPress={openScan}
+              onPress={isConnected || reconnectAttempt ? undefined : openScan}
               right={
                 <View style={styles.pill}>
                   <View style={[styles.pillDot, { backgroundColor: statusDotColor }]} />
@@ -679,20 +719,32 @@ export default function SettingsScreen() {
               sub={rssiSub}
             />
             <Divider />
-            <SettingRow
-              label="Scan for bike"
-              onPress={openScan}
-              right={
-                <Icon color={colors.onSurfaceVariant} name="solar:alt-arrow-right-linear" size={20} />
-              }
-            />
+            <LinkInspector />
             <Divider />
+            {!isConnected && <>
+              {reconnectAttempt ? (
+                <SettingRow label="Cancel reconnect" onPress={handleDisconnect}
+                  right={<Text style={[styles.actionText, styles.actionPrimary]}>CANCEL</Text>} />
+              ) : <SettingRow
+                label="Scan for bike"
+                onPress={openScan}
+                right={<Icon color={colors.onSurfaceVariant} name="solar:alt-arrow-right-linear" size={20} />}
+              />}
+              <Divider />
+              <SettingRow
+                label="Direction test results"
+                onPress={() => setShowResults(open => !open)}
+                right={<Text style={styles.actionText}>{showResults ? 'HIDE' : 'SHOW'}</Text>}
+              />
+              {showResults && <DirectionLab busy={customSending} isVirtual={false} />}
+              <Divider />
+            </>}
             {isConnected ? (
               <SettingRow
-                accessibilityLabel="Send test packet over BLE"
+                accessibilityLabel="Preview straight test packet"
                 label="Send test packet"
-                onPress={handleSendTestPacket}
-                right={<Text style={[styles.actionText, styles.actionPrimary]}>SEND</Text>}
+                onPress={() => previewPacket('Straight · 30 m', baselinePayload(DIRECTION_TESTS[0]))}
+                right={<Text style={[styles.actionText, styles.actionPrimary]}>PREVIEW</Text>}
               />
             ) : (
               <SettingRow
@@ -704,10 +756,66 @@ export default function SettingsScreen() {
               <>
                 <Divider />
                 <View style={styles.directionTests}>
-                  <Text style={styles.directionTitle}>CLUSTER ARROW TESTS</Text>
+                  <Text style={styles.directionTitle}>CLUSTER PACKET TESTS</Text>
                   <Text style={styles.directionHelp}>
-                    Park and stop navigation first. Each tap sends once; the BLE rate does not apply. RAW tests use literal wire codes, not maneuver labels. Bear/sharp guidance is unverified and currently clears the bike display; use the phone instruction.
+                    Park and stop navigation first. Each confirmed test sends one packet. The BLE rate does not apply.
                   </Text>
+                  <View accessibilityRole="tablist" style={[styles.segTrack, styles.packetTabs]}>
+                      {(['Guided', 'Directions', 'Other tests'] as const).map(tab => (
+                      <Pressable key={tab} accessibilityRole="tab" accessibilityState={{ selected: packetTab === tab }}
+                        onPress={() => setPacketTab(tab)} style={[styles.segment, packetTab === tab && styles.segmentActive]}>
+                        <Text style={[styles.segmentLabel, packetTab === tab && styles.segmentLabelActive]}>{tab}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                  {packetTab === 'Guided' ? (
+                    <DirectionLab busy={customSending} preview={previewPacket} isVirtual={isVirtual} />
+                  ) : packetTab === 'Directions' ? (
+                    <>
+                      <Text style={styles.directionHelp}>Each pair holds distance at 30 m and ETA at 8:37 PM. Compare lowercase and uppercase with the same suffix. Clear between trials and record the arrow, exit digit, and whether it blinks.</Text>
+                      <View style={styles.rateChips}>
+                        <Pressable accessibilityRole="button" disabled={customSending}
+                          onPress={() => previewPacket('Clear guidance · B / 0 m', DIRECTION_CLEAR_PACKET)}
+                          style={({ pressed }) => [styles.rateChip, pressed && styles.rateChipPressed]}>
+                          <Text style={styles.rateChipLabel}>Preview clear (B / 0 m)</Text>
+                        </Pressable>
+                      </View>
+                      {DIRECTION_TEST_GROUPS.map((group, index) => (
+                        <View key={group.title}>
+                          {index === 0 ? <Text style={styles.directionTitle}>{group.title}</Text> : (
+                            <SettingRow label={showOtherLetters ? 'Hide other letters' : 'Show other letters (unverified)'}
+                              onPress={() => setShowOtherLetters(value => !value)} />
+                          )}
+                          {(index === 0 || showOtherLetters) && <>
+                            <Text style={styles.directionHelp}>{group.help} All these rows use suffix 000.</Text>
+                            {group.pairs.map(({ code, note }) => (
+                              <View key={code} style={styles.directionPair}>
+                                <Text style={styles.directionNote}>{note}</Text>
+                                {directionChip(code, '000')}
+                                {directionChip(code.toUpperCase(), '000')}
+                              </View>
+                            ))}
+                          </>}
+                        </View>
+                      ))}
+                      <Text style={styles.directionTitle}>ROUNDABOUT AND SUFFIX</Text>
+                      <Text style={styles.directionHelp}>Compare each pair without changing the suffix. Only u with 010, 020, and 030 has verified exit digits.</Text>
+                      {['u', 'v'].flatMap(code => ['010', '020', '030', '040'].map(suffix => (
+                        <View key={`${code}-${suffix}`} style={styles.directionPair}>
+                          <Text style={styles.directionNote}>{code}/{code.toUpperCase()} · suffix {suffix}</Text>
+                          {directionChip(code, suffix)}
+                          {directionChip(code.toUpperCase(), suffix)}
+                        </View>
+                      )))}
+                      {[['i', '001'], ['i', '010'], ['i', '100'], ['g', '020']].map(([code, suffix]) => (
+                        <View key={`${code}-${suffix}`} style={styles.directionPair}>
+                          <Text style={styles.directionNote}>{code}/{code.toUpperCase()} · suffix {suffix} (unverified)</Text>
+                          {directionChip(code, suffix)}
+                          {directionChip(code.toUpperCase(), suffix)}
+                        </View>
+                      ))}
+                    </>
+                  ) : <>
                   <Text style={styles.directionTitle}>CUSTOM ASCII PACKET</Text>
                   <TextInput
                     accessibilityLabel="Custom ASCII navigation packet"
@@ -718,9 +826,8 @@ export default function SettingsScreen() {
                     spellCheck={false}
                     style={{ color: colors.onSurface, borderColor: colors.primary, borderWidth: 1, padding: 12, marginVertical: 8 }}
                   />
-                  <PrimaryButton label={customSending ? 'Sending…' : 'Send custom packet once'} onPress={() => void handleCustomPacket()} loading={customSending} />
+                  <PrimaryButton label={customSending ? 'Sending…' : 'Preview custom packet'} onPress={() => previewPacket('Custom packet', customPacket.trim())} loading={customSending} />
                   <Text style={styles.directionHelp}>Paste ASCII from the test worksheet. Newline framing is added automatically. Fixed ETA stays exactly as entered; no +10 minute adjustment.</Text>
-                  {lastCustomPacket !== '' && <Text selectable style={styles.directionHelp}>{lastCustomPacket}</Text>}
                   <Text style={styles.directionTitle}>NEXT PACKET TESTS</Text>
                   <Text style={styles.directionHelp}>Choose a test to preview its exact packet, then send once. All experiments keep ETA at 8:37 PM unless testing ETA.</Text>
                   {PACKET_EXPERIMENTS.map(group => (
@@ -733,13 +840,7 @@ export default function SettingsScreen() {
                             key={test.label}
                             accessibilityLabel={`Preview ${test.label} packet`}
                             disabled={customSending}
-                            onPress={() => {
-                              setCustomPacket(test.payload);
-                              Alert.alert(test.label, test.payload, [
-                                { text: 'Keep in custom field', style: 'cancel' },
-                                { text: isVirtual ? 'Preview virtually' : 'Send once', onPress: () => void handleCustomPacket(test.payload, test.label) },
-                              ]);
-                            }}
+                             onPress={() => previewPacket(test.label, test.payload)}
                             style={({ pressed }) => [styles.rateChip, pressed && styles.rateChipPressed]}
                           >
                             <Text style={styles.rateChipLabel}>{test.label}</Text>
@@ -752,21 +853,18 @@ export default function SettingsScreen() {
                   <View style={styles.rateChips}>
                     {DIRECTION_TESTS.map((test) => (
                       <Pressable
-                        accessibilityLabel={`Send ${test.label} test to cluster`}
+                        accessibilityLabel={`Preview ${test.label} test`}
+                        disabled={customSending}
                         key={test.label}
-                        onPress={() => void handleDirectionTest(
-                          test.direction,
-                          test.distanceM,
-                          test.isUturn,
-                          test.rawSuffix,
-                          test.etaHour,
-                        )}
+                        onPress={() => previewPacket(test.label, baselinePayload(test))}
                         style={({ pressed }) => [styles.rateChip, pressed && styles.rateChipPressed]}
                       >
                         <Text style={styles.rateChipLabel}>{test.label}</Text>
                       </Pressable>
                     ))}
                   </View>
+                  </>}
+                  {currentTest && <Text selectable style={styles.directionHelp}>{currentTest.result}</Text>}
                 </View>
               </>
             )}
@@ -783,42 +881,6 @@ export default function SettingsScreen() {
               </>
             )}
           </View>
-        </View>
-
-        <View style={styles.group}>
-          <SectionLabel>02 / NAVIGATION SOURCE</SectionLabel>
-          <View style={styles.navCard}>
-            <View style={styles.segTrack}>
-              {NAV_SEGMENTS.map((seg) => {
-                const active = navMode === seg.mode;
-                return (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    key={seg.mode}
-                    onPress={() => {
-                      if (useRide.getState().isRecording) {
-                        Alert.alert('Ride in progress', 'Stop and save your ride before changing navigation mode.');
-                        return;
-                      }
-                      void setMode(seg.mode);
-                    }}
-                    style={({ pressed }) => [
-                      styles.segment,
-                      active && styles.segmentActive,
-                      pressed && !active && styles.segmentPressed,
-                    ]}
-                  >
-                    <Text style={[styles.segmentLabel, active && styles.segmentLabelActive]}>
-                      {seg.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-            <Text style={styles.segDescription}>{NAV_DESCRIPTION[navMode]}</Text>
-          </View>
-          {navMode === 'google-maps' && <BridgeStatusCard />}
         </View>
 
         <View style={styles.group}>
@@ -1081,6 +1143,28 @@ const styles = StyleSheet.create({
 
   directionTests: {
     paddingTop: spacing.md,
+  },
+  packetTabs: {
+    margin: spacing.md,
+  },
+  directionPair: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+  },
+  directionNote: {
+    flex: 1,
+    fontFamily: fonts.body,
+    color: colors.onSurfaceVariant,
+    fontSize: 12,
+  },
+  directionCase: {
+    width: 48,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   directionTitle: {
     fontFamily: fonts.monoBold,

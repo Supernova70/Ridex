@@ -3,10 +3,9 @@
  *
  * Single responsibility: own ONE foreground-service location task for
  * the entire app lifetime while recording. Fans out to:
- *   1. useTelemetry.setSpeed()  — drives BLE nav-packet speed field
+ *   1. useTelemetry.setSpeed()  — live speed display
  *   2. useRide.recordGpsPoint() — builds GPS trace for history
- *   3. auto-advance             — calls advanceStep() when within 25 m of next
- *                                  step's maneuver coordinate (Phase B)
+ *   3. auto-advance             — tracks progress along the active route
  *
  * startRecorder() / stopRecorder() are called by navigation.ts and by the
  * Google Maps bridge (Phase C) — never directly by UI components.
@@ -17,17 +16,14 @@
 
 import { startRideLocation, stopRideLocation } from '@/platform/ride-location';
 
-import { directionForManeuver } from '@/ble/nav-packet';
 import { log } from '@/lib/log';
-import { useNavigation } from '@/state/navigation';
+import { createRouteProgress } from '@/services/route-progress';
+import type { PlannedRoute } from '@/services/routing';
+import { applyRouteProgress, useNavigation } from '@/state/navigation';
 import { useRide } from '@/state/ride';
 import { useTelemetry } from '@/state/telemetry';
 
 const TAG = 'RideRecorder';
-
-// Auto-advance threshold: if GPS is within this many metres of the next step's
-// maneuver coordinate, automatically advance to the next step.
-const AUTO_ADVANCE_THRESHOLD_M = 25;
 
 let recording = false;
 let startPromise: Promise<void> | null = null;
@@ -35,19 +31,6 @@ let startGeneration = 0;
 let activeProfile: RecorderProfile | null = null;
 
 export type RecorderProfile = 'navigation' | 'logging';
-
-/** Haversine distance in metres. */
-function haversineM(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371000;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
 
 export async function startRecorder(profile: RecorderProfile = 'navigation'): Promise<void> {
   if (recording) {
@@ -61,6 +44,8 @@ export async function startRecorder(profile: RecorderProfile = 'navigation'): Pr
   }
 
   const generation = ++startGeneration;
+  let trackedRoute: PlannedRoute | undefined;
+  let track: ReturnType<typeof createRouteProgress> | undefined;
 
   startPromise = (async () => {
     try {
@@ -68,16 +53,15 @@ export async function startRecorder(profile: RecorderProfile = 'navigation'): Pr
         async (loc) => {
           if (generation !== startGeneration) return;
           const { latitude, longitude, speed } = loc.coords;
-          if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return;
-          const speedKmh = speed != null && Number.isFinite(speed) && speed >= 0 && speed <= 70 ? speed * 3.6 : 0;
-          useTelemetry.getState().setSpeed(speedKmh);
-
-          if (useRide.getState().isRecording) {
-            useRide.getState().recordGpsPoint(latitude, longitude, speed, loc.timestamp, loc.coords.accuracy ?? undefined);
-            await useRide.getState().checkpoint();
-          }
+          const ride = useRide.getState();
+          // Share the trace's coordinate, timestamp, accuracy and speed checks.
+          if (!ride.isRecording || !Number.isFinite(loc.timestamp) ||
+              !ride.recordGpsPoint(latitude, longitude, speed, loc.timestamp, loc.coords.accuracy ?? undefined)) return;
+          await ride.checkpoint();
 
           if (generation !== startGeneration) return;
+          const speedKmh = speed != null && Number.isFinite(speed) && speed >= 0 && speed <= 70 ? speed * 3.6 : 0;
+          useTelemetry.getState().setSpeed(speedKmh);
 
           // A previous in-app route must never overwrite Maps bridge guidance.
           if (profile !== 'navigation') return;
@@ -86,28 +70,12 @@ export async function startRecorder(profile: RecorderProfile = 'navigation'): Pr
             return;
           }
 
-          const nextIdx = nav.currentStepIndex + 1;
-          if (nextIdx >= nav.route.steps.length) {
-            return;
+          if (!track || trackedRoute !== nav.route) {
+            trackedRoute = nav.route;
+            track = createRouteProgress(nav.route);
           }
-
-          const nextStep = nav.route.steps[nextIdx]!;
-          if (nextStep.lat == null || nextStep.lon == null) {
-            return;
-          }
-
-          const dist = haversineM(latitude, longitude, nextStep.lat, nextStep.lon);
-          const activeStep = nav.route.steps[nav.currentStepIndex];
-          if (activeStep) {
-            const telemetry = useTelemetry.getState();
-            const { dir, uturn } = directionForManeuver(activeStep.maneuver, dist);
-            telemetry.setManeuver(dir, dist, telemetry.currentEtaAtMs, uturn, activeStep.roundaboutExit);
-          }
-
-          if (dist < AUTO_ADVANCE_THRESHOLD_M) {
-            log.info(TAG, `Auto-advancing step (${dist.toFixed(0)} m to maneuver)`);
-            nav.advanceStep();
-          }
+          const progress = track(nav.currentStepIndex, loc);
+          if (progress) applyRouteProgress(progress.index, progress.distance);
         },
       );
 

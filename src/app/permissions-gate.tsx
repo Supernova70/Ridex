@@ -101,9 +101,9 @@ const STEP_CONFIG: Record<Exclude<Step, 'done'>, StepConfig> = {
 };
 
 const DONE_BODY =
-  'Connect your bike when you are ready. Any permissions you skipped can be enabled when you need them.';
+  'You can allow location and nearby devices later. Connect your bike when you’re ready.';
 const GMAPS_CARD_SUB =
-  'Send turn arrows from Google Maps to your Hero cluster. ~1 min setup.';
+  'Set up access here, then choose Google Maps under Navigation source in Settings.';
 
 // ─── Permission helpers (UNCHANGED — pure native permission requests) ─────────
 
@@ -352,7 +352,7 @@ export default function PermissionsGate() {
       <View style={s.progressBlock}>
         <ProgressBar current={isDone ? TOTAL_STEPS : stepIndex + 1} />
         <Text style={s.stepLabel}>
-          {isDone ? 'SETUP COMPLETE' : `STEP ${stepIndex + 1} OF ${TOTAL_STEPS}`}
+          {isDone ? 'NEXT STEPS' : `STEP ${stepIndex + 1} OF ${TOTAL_STEPS}`}
         </Text>
       </View>
 

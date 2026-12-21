@@ -29,6 +29,7 @@ interface NavigationState {
   /** Active route — shortcut to routes[selectedRouteIndex]. */
   route: PlannedRoute | null;
   selectedRouteIndex: number;
+  /** Segment being traveled. Its end is the next step's maneuver location. */
   currentStepIndex: number;
   errorMessage: string | null;
   sessionReady: boolean;
@@ -173,7 +174,7 @@ export const useNavigation = create<NavigationState>((set, get) => ({
     }
 
     set({ currentStepIndex: next });
-    pushStepToTelemetry(route.steps[next]);
+    pushStepToTelemetry(getGuidanceStep(route, next) ?? undefined);
   },
 
   setSessionReady: (ready: boolean) => set({ sessionReady: ready }),
@@ -201,23 +202,61 @@ export const useNavigation = create<NavigationState>((set, get) => ({
   },
 }));
 
+/** Provider maneuvers occur at step start; distance/duration describe the road after it. */
+export function getGuidanceStep(route: PlannedRoute, index: number): RouteStep | null {
+  const segment = route.steps[index];
+  if (!segment) return null;
+  const target = route.steps[index + 1];
+  if (!target) {
+    if (directionForManeuver(segment.maneuver, 0).dir === 'B') return { ...segment, distance: 0 };
+    // Some routes omit an arrival step. Never repeat the turn already passed.
+    return { ...segment, maneuver: 'unknown', roundaboutExit: undefined, instruction: 'Follow route to destination' };
+  }
+
+  const step = { ...target, distance: segment.distance, duration: segment.duration };
+  // An intermediate leg's departure is a stop, not a straight arrow. Don't
+  // announce arrival until the rider actually reaches the final coordinate.
+  const arrival = directionForManeuver(target.maneuver, 0).dir === 'B';
+  if (arrival && index + 2 === route.steps.length) {
+    return { ...step, maneuver: 'destination-ahead', instruction: 'Continue to destination' };
+  }
+  if (target.via || arrival || /^(?:depart|via)(?:$|[-_\s])/i.test(target.maneuver)) {
+    return { ...step, maneuver: 'via', roundaboutExit: undefined, instruction: 'Continue to next stop' };
+  }
+  return step;
+}
+
+/** GPS ticks preserve the session ETA and publish just the final matched step. */
+export function applyRouteProgress(index: number, distance: number): void {
+  const { route, currentStepIndex, status, sessionReady } = useNavigation.getState();
+  if (!route || status !== 'active' || !sessionReady || index < currentStepIndex) return;
+  const step = getGuidanceStep(route, index);
+  if (!step) return;
+  if (index !== currentStepIndex) useNavigation.setState({ currentStepIndex: index });
+  const arrival = directionForManeuver(step.maneuver, 0).dir === 'B';
+  publishManeuver(step, arrival ? 0 : distance, useTelemetry.getState().currentEtaAtMs);
+}
+
+function publishManeuver(step: RouteStep, distance: number, etaAtMs: number | null): void {
+  const distanceM = Math.max(0, Math.round(distance));
+  const { dir, uturn } = directionForManeuver(step.maneuver, distanceM);
+  useTelemetry.getState().setManeuver(dir, distanceM, etaAtMs, uturn, step.roundaboutExit);
+}
+
 /** Push a route step's maneuver into the telemetry store. */
 export function pushStepToTelemetry(step: RouteStep | undefined): void {
   if (!step) return;
   const { route, currentStepIndex } = useNavigation.getState();
-  const distanceM = Math.max(0, Math.round(step.distance));
   const remainingDurationS = route
     ? route.steps
         .slice(currentStepIndex)
         .reduce((total, routeStep) => total + Math.max(0, routeStep.duration), 0)
     : Math.max(0, step.duration);
   const etaAtMs = Date.now() + remainingDurationS * 1000;
-  const { dir, uturn } = directionForManeuver(step.maneuver, distanceM);
-  useTelemetry.getState().setManeuver(dir, distanceM, etaAtMs, uturn, step.roundaboutExit);
+  publishManeuver(step, step.distance, etaAtMs);
 }
 
 export function getCurrentStep(): RouteStep | null {
   const { route, currentStepIndex } = useNavigation.getState();
-  if (!route || currentStepIndex >= route.steps.length) return null;
-  return route.steps[currentStepIndex];
+  return route ? getGuidanceStep(route, currentStepIndex) : null;
 }

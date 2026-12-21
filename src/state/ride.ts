@@ -41,7 +41,8 @@ interface RideState {
   startRide: (source: NavSource) => void;
   stopRide: () => Promise<void>;
   checkpoint: () => Promise<void>;
-  recordGpsPoint: (lat: number, lon: number, speedMs: number | null, timestamp?: number, accuracyM?: number) => void;
+  /** Only accepted trace points may update route progress. */
+  recordGpsPoint: (lat: number, lon: number, speedMs: number | null, timestamp?: number, accuracyM?: number) => boolean;
   reset: () => void;
 }
 
@@ -149,11 +150,13 @@ export const useRide = create<RideState>((set, get) => ({
   },
 
   recordGpsPoint: (lat, lon, speedMs, timestamp = Date.now(), accuracyM) => {
-    if (saving || !get().isRecording || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (accuracyM !== undefined && (!Number.isFinite(accuracyM) || accuracyM < 0 || accuracyM > 50))) return;
+    if (saving || !get().isRecording || !Number.isFinite(lat) || !Number.isFinite(lon) ||
+        Math.abs(lat) > 90 || Math.abs(lon) > 180 ||
+        (accuracyM !== undefined && (!Number.isFinite(accuracyM) || accuracyM < 0 || accuracyM > 50))) return false;
     const { distanceM, maxSpeedKmh, startedAt } = get();
     const gpsTrace = trace;
     const ts = timestamp;
-    if (!Number.isFinite(ts) || ts < (startedAt ?? 0) - 5000 || ts > Date.now() + 10000) return;
+    if (!Number.isFinite(ts) || ts < (startedAt ?? 0) - 5000 || ts > Date.now() + 10000) return false;
 
     // Speed: convert m/s → km/h, null if unavailable
     const speedKmh = speedMs !== null && Number.isFinite(speedMs) && speedMs >= 0 && speedMs <= 70 ? speedMs * 3.6 : null;
@@ -164,7 +167,7 @@ export const useRide = create<RideState>((set, get) => ({
       const prev = gpsTrace[gpsTrace.length - 1]!;
       const raw = haversineM(prev.lat, prev.lon, lat, lon);
       const elapsedS = (ts - prev.ts) / 1000;
-      if (elapsedS <= 0 || raw / elapsedS > 70) return;
+      if (elapsedS <= 0 || raw / elapsedS > 70) return false;
       // A missing segment is not evidence of the road actually travelled.
       if (elapsedS <= 30) addedM = raw;
     }
@@ -182,6 +185,7 @@ export const useRide = create<RideState>((set, get) => ({
       maxSpeedKmh: newMax,
       avgSpeedKmh: avgKmh,
     });
+    return true;
   },
 
   reset: () => { trace = []; checkpointedCount = 0; set(DEFAULTS); },

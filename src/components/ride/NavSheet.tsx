@@ -1,5 +1,5 @@
 import { router } from 'expo-router';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Alert, Share, Linking, Pressable, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -12,6 +12,7 @@ import Animated, {
 import * as Location from 'expo-location';
 import * as IntentLauncher from 'expo-intent-launcher';
 
+import { directionForManeuver } from '@/ble/nav-packet';
 import Icon from '@/components/Icon';
 import PrimaryButton from '@/components/PrimaryButton';
 import { trafficLegend } from '@/components/ride/traffic-legend';
@@ -21,7 +22,7 @@ import { exportBridgeDiagnostics, getBridgeHealth, type BridgeHealth } from '@/s
 import { useConnection } from '@/state/connection';
 import { completeArrivalSession, startRideSession, stopRideSession } from '@/services/ride-session';
 import { useGoogleBridgeSetup } from '@/state/google-bridge-setup';
-import { useNavigation } from '@/state/navigation';
+import { getGuidanceStep, useNavigation } from '@/state/navigation';
 import { useNavSource } from '@/state/nav-source';
 import { useRide } from '@/state/ride';
 import { useTelemetry } from '@/state/telemetry';
@@ -58,26 +59,20 @@ function fmtCountdown(totalS: number): string {
   return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
 }
 
-/** Map an OLA/OSRM maneuver string to a bold solar arrow icon. */
+/** Use the same classification as the bike; never invent an arrow for an unknown step. */
 function iconForManeuver(maneuver: string): string {
-  const m = maneuver.toLowerCase().replace(/\s+/g, '-');
-  if (m.includes('uturn') || m.includes('u-turn')) return 'solar:arrow-down-bold';
-  if (m.includes('sharp-left')) return 'solar:arrow-left-bold';
-  if (m.includes('sharp-right')) return 'solar:arrow-right-bold';
-  if (m.includes('slight-left')) return 'solar:arrow-left-up-bold';
-  if (m.includes('slight-right')) return 'solar:arrow-right-up-bold';
-  if (m.includes('recalculat')) return 'solar:refresh-linear';
-  if (
-    m.includes('arrive') ||
-    m.includes('end-of-road') ||
-    m.includes('finish') ||
-    m.includes('waypoint')
-  ) {
-    return 'solar:map-arrow-right-bold';
+  switch (directionForManeuver(maneuver, 0).dir) {
+    case 'u': return 'solar:arrow-down-bold';
+    case 'i': return 'solar:arrow-up-bold';
+    case 'j': return 'solar:arrow-left-bold';
+    case 'g': return 'solar:arrow-right-bold';
+    case 'fork-left':
+    case 'v': return 'solar:arrow-left-up-bold';
+    case 'V': return 'solar:arrow-right-up-bold';
+    case 'p': return /left$/i.test(maneuver.trim()) ? 'solar:arrow-left-bold' : 'solar:arrow-right-bold';
+    case 'B': return 'ph:map-pin-fill';
+    default: return /recalculat/i.test(maneuver) ? 'solar:refresh-linear' : 'solar:route-linear';
   }
-  if (m.includes('left')) return 'solar:arrow-left-bold';
-  if (m.includes('right')) return 'solar:arrow-right-bold';
-  return 'solar:arrow-up-bold';
 }
 
 // ─── Reanimated loading skeleton ──────────────────────────────────────────────
@@ -280,8 +275,18 @@ export function NavInstructionCard({ onLayout }: { onLayout?: (event: LayoutChan
   const stepIndex = useNavigation((s) => s.currentStepIndex);
   const status = useNavigation((s) => s.status);
   const sessionReady = useNavigation((s) => s.sessionReady);
-  const lastUpdatedAt = useTelemetry((s) => s.lastUpdatedAt);
+  const liveDistance = useTelemetry((s) => s.hasManeuver ? s.currentDistanceM : null);
+  const etaAtMs = useTelemetry((s) => s.currentEtaAtMs);
+  const secondsLeft = useTelemetry((s) => s.currentEtaAtMs == null ? null :
+    Math.max(0, Math.round((s.currentEtaAtMs - s.lastUpdatedAt) / 1000)));
   const speedKmh = useTelemetry((s) => Math.round(s.currentSpeedKmh));
+  const afterTurnM = useMemo(() => {
+    let total = 0;
+    if (route) {
+      for (let i = stepIndex + 1; i < route.steps.length; i++) total += route.steps[i].distance;
+    }
+    return total;
+  }, [route, stepIndex]);
 
   const handleStopNavigation = useCallback(() => {
     stopRideSession().catch((e) => {
@@ -301,17 +306,16 @@ export function NavInstructionCard({ onLayout }: { onLayout?: (event: LayoutChan
   }, []);
 
   if (status !== 'active' || !route) return null;
-  const step = route.steps[stepIndex];
+  const step = getGuidanceStep(route, stepIndex);
   if (!step) return null;
 
-  const remaining = route.steps.slice(stepIndex);
-  const remainingDist = remaining.reduce((acc, st) => acc + st.distance, 0);
-  const remainingTime = remaining.reduce((acc, st) => acc + st.duration, 0);
-  const etaStr = lastUpdatedAt ? fmtClock(lastUpdatedAt + remainingTime * 1000) : '--:--';
-  const nextStep = route.steps[stepIndex + 1] ?? null;
+  const distance = sessionReady && liveDistance !== null ? liveDistance : step.distance;
+  const remainingDist = distance + afterTurnM;
+  const etaStr = etaAtMs == null ? '--:--' : fmtClock(etaAtMs);
+  const nextStep = getGuidanceStep(route, stepIndex + 1);
 
-  const distIsKm = step.distance > 1000;
-  const distValue = distIsKm ? (step.distance / 1000).toFixed(1) : `${Math.round(step.distance)}`;
+  const distIsKm = distance >= 1000;
+  const distValue = distIsKm ? (distance / 1000).toFixed(1) : `${Math.round(distance)}`;
 
   return (
     <ScrollView
@@ -329,7 +333,7 @@ export function NavInstructionCard({ onLayout }: { onLayout?: (event: LayoutChan
           <Icon color={colors.onPrimary} name={iconForManeuver(step.maneuver)} size={48} />
         </View>
         <View style={styles.navHeadText}>
-          <Text style={styles.eyebrow}>Current turn</Text>
+          <Text style={styles.eyebrow}>Next instruction</Text>
           <Text style={styles.navInstruction} numberOfLines={2}>
             {step.instruction}
           </Text>
@@ -380,7 +384,7 @@ export function NavInstructionCard({ onLayout }: { onLayout?: (event: LayoutChan
         </View>
         <View style={styles.miniStat}>
           <Text style={styles.miniLabel}>Time</Text>
-          <Text style={styles.miniValue}>{fmtCountdown(remainingTime)}</Text>
+          <Text style={styles.miniValue}>{secondsLeft == null ? '--:--' : fmtCountdown(secondsLeft)}</Text>
         </View>
       </View>
 
@@ -456,6 +460,7 @@ export function BridgePanel({
   const batteryPromptSeen = useGoogleBridgeSetup((s) => s.batteryPromptSeen);
   const batteryConfigured = useGoogleBridgeSetup((s) => s.batteryConfiguredByUser);
   const isVirtual = useConnection((s) => s.isVirtual);
+  const connected = useConnection((s) => s.status === 'connected');
   const maneuver = useTelemetry(useShallow(s => ({hasManeuver:s.hasManeuver,currentDirection:s.currentDirection,currentDistanceM:s.currentDistanceM,currentEtaAtMs:s.currentEtaAtMs})));
 
   const setupComplete = notificationGranted && batteryPromptSeen;
@@ -485,29 +490,30 @@ export function BridgePanel({
   }, [riding]);
 
   const fresh = riding && receivingEvents;
-  const stage: 'setup' | 'listening' | 'receiving' = !setupComplete
-    ? 'setup'
-    : riding && fresh
-      ? 'receiving'
-      : 'listening';
+  const stage = !setupComplete ? 'setup' : !riding ? 'ready' : fresh ? 'receiving' : 'listening';
 
   const statusCopy: Record<typeof stage, { title: string; body: string }> = {
     setup: {
       title: 'Setup required',
-      body: 'Complete the one-time setup — notification access and battery optimization — before starting the bridge.',
+      body: 'Allow notification access and review battery settings before starting a Maps ride.',
     },
-    listening: riding
-      ? {
-          title: 'Waiting for turn events',
-          body: 'Listening for Google Maps notifications. Start navigation in Google Maps to see arrows on your cluster.',
-        }
-      : {
-          title: 'Bridge ready',
-          body: 'Start a bridge ride, then open Google Maps and begin navigation. Turn arrows forward to your cluster automatically.',
-        },
+    ready: {
+      title: isVirtual ? 'Preview ready' : connected ? 'Bridge ready' : 'Connect your bike',
+      body: isVirtual
+        ? 'Start a bridge ride, then navigate in Google Maps. Turns appear here only. No Bluetooth packets are sent.'
+        : connected
+          ? 'Start a bridge ride here, then open Google Maps and begin navigation.'
+          : 'Connect your bike in Settings before starting a bridge ride.',
+    },
+    listening: {
+      title: 'Waiting for directions',
+      body: isVirtual
+        ? 'Start navigation in Google Maps to preview turns here. Nothing is sent to a bike.'
+        : 'Listening for Google Maps directions. Start navigation in Maps to share turns with your bike.',
+    },
     receiving: {
       title: 'Receiving turn events',
-      body: isVirtual ? 'Virtual bike: decoded guidance is shown below. No Bluetooth packets are sent.' : 'Google Maps guidance is being decoded. Physical cluster output still requires verified Hero packets.',
+      body: isVirtual ? 'Preview only. No Bluetooth packets are sent.' : 'RideX is reading directions from Google Maps.',
     },
   };
 
@@ -518,7 +524,11 @@ export function BridgePanel({
     ending: {title:'Maps navigation stopped',body:'Waiting briefly for a replacement notification before finishing the ride.'},
   };
   const copy = riding && holds[phase] ? holds[phase]! : riding && parseFailure ? {title:'Maps update could not be decoded',body: parseFailure === 'missing-distance' ? 'The notification did not contain a next-turn distance. Waiting for a complete update.' : 'Notifications are arriving, but this maneuver could not be recognized. Export diagnostics so its icon can be checked.'} : statusCopy[stage];
-  const stageActiveIndex = stage === 'setup' ? 0 : stage === 'listening' ? 1 : 2;
+  const waitingForEta = fresh && !isVirtual && maneuver.hasManeuver &&
+    maneuver.currentDirection !== 'B' && maneuver.currentEtaAtMs == null;
+  const paused = riding && Boolean(holds[phase] || parseFailure || waitingForEta);
+  const firstStage = !setupComplete ? 'Setup' : !connected && !riding ? 'Connect' : 'Ready';
+  const stageActiveIndex = paused ? 1 : stage === 'receiving' ? 2 : stage === 'listening' ? 1 : 0;
 
   const openGoogleMaps = useCallback(() => {
     IntentLauncher.startActivityAsync('android.intent.action.VIEW', {data:'geo:0,0',packageName:'com.google.android.apps.maps'}).catch(() =>
@@ -538,8 +548,10 @@ export function BridgePanel({
       <View style={styles.panelCard}>
         <View style={styles.accentLeft} />
         <Text style={styles.eyebrow}>Bridge status</Text>
-        <Text style={styles.panelTitle}>{copy.title}</Text>
-        <Text style={styles.panelBody}>{copy.body}</Text>
+        <Text style={styles.panelTitle}>{waitingForEta ? 'Waiting for an ETA' : copy.title}</Text>
+        <Text style={styles.panelBody}>{waitingForEta
+          ? 'Bike guidance will resume when Google Maps provides an arrival time. Ride recording continues.'
+          : copy.body}</Text>
         {riding && isVirtual && <Text selectable style={styles.bridgeDiagnostic}>
           {fresh && maneuver.hasManeuver
             ? `VIRTUAL · ${maneuver.currentDirection.toUpperCase() === 'J' ? 'Left' : maneuver.currentDirection.toUpperCase() === 'G' ? 'Right' : maneuver.currentDirection.toUpperCase() === 'U' ? 'U-turn' : maneuver.currentDirection === 'v' ? 'Bear left' : maneuver.currentDirection === 'V' ? 'Bear right' : maneuver.currentDirection === 'fork-left' ? 'Left fork' : maneuver.currentDirection === 'roundabout' ? 'Roundabout' : maneuver.currentDirection === 'C' ? 'Clear' : maneuver.currentDirection === 'B' ? 'Arrival' : maneuver.currentDirection === 'p' ? 'Sharp turn (side unverified)' : 'Straight'} · ${fmtDist(maneuver.currentDistanceM)} · ETA ${maneuver.currentEtaAtMs == null ? 'unknown' : fmtClock(maneuver.currentEtaAtMs)}`
@@ -555,7 +567,7 @@ export function BridgePanel({
           Share.share({message:exportBridgeDiagnostics(),title:'RideX bridge diagnostics'}).catch(error => log.error('BridgePanel','Diagnostic export failed',error));
         }}><Text style={styles.bridgeDiagnostic}>Export bridge diagnostics</Text></Pressable>
         <View style={styles.stageChips}>
-          {['Setup required', 'Listening', 'Receiving'].map((label, i) => {
+          {[firstStage, paused ? 'Waiting' : 'Listening', 'Receiving'].map((label, i) => {
             const active = i === stageActiveIndex;
             return (
               <View key={label} style={[styles.stageChip, active && styles.stageChipActive]}>
@@ -623,8 +635,8 @@ export function BridgePanel({
       />
       <ChecklistRow
         done={batteryConfigured}
-        label="Battery optimization excluded"
-        doneLabel="Excluded"
+        label="Battery settings"
+        doneLabel="Confirmed by you"
         iconDone="solar:check-read-bold"
         iconPending="solar:battery-charge-linear"
         onPress={() => router.push('/battery-optimization')}

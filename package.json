@@ -47,7 +47,12 @@
     "typescript": "~6.0.3"
   },
   "scripts": {
+    "test:link-diagnostics": "node --experimental-strip-types scripts/test-link-diagnostics.mjs",
+    "test:ble-recovery": "node --experimental-strip-types --experimental-transform-types scripts/test-ble-recovery.mjs",
+    "test:direction-lab": "node --experimental-strip-types --experimental-transform-types scripts/test-direction-lab.mjs",
     "test:nav-packets": "node --experimental-strip-types --experimental-transform-types scripts/test-nav-packets.mjs",
+    "test:nav-replay": "node --experimental-strip-types --experimental-transform-types scripts/test-nav-replay.mjs",
+    "test:route-maneuvers": "node --experimental-strip-types --experimental-transform-types scripts/test-route-maneuvers.mjs",
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",

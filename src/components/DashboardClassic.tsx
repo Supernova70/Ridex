@@ -181,17 +181,17 @@ export default function DashboardScreen() {
     }, [loadRides]),
   );
 
+  const isConnected = connStatus === 'connected';
   const quickActions: QuickAction[] = useMemo(
     () => [
-      { id: 'navigate', label: 'Navigate', icon: 'solar:map-arrow-right-linear', active: true, onPress: openRide },
+      { id: 'navigate', label: navMode === 'google-maps' ? 'Maps ride' : 'Navigate', icon: 'solar:map-arrow-right-linear', active: true, onPress: openRide },
       { id: 'history', label: 'History', icon: 'solar:history-linear', onPress: openStats },
-      { id: 'scan', label: 'Scan bike', icon: 'solar:bluetooth-linear', onPress: openScan },
+      { id: 'scan', label: isConnected ? 'Bike link' : 'Scan bike', icon: 'solar:bluetooth-linear', onPress: isConnected ? openSettings : openScan },
       { id: 'settings', label: 'Settings', icon: 'solar:settings-linear', onPress: openSettings },
     ],
-    [openRide, openStats, openScan, openSettings],
+    [navMode, openRide, openStats, openScan, openSettings, isConnected],
   );
 
-  const isConnected = connStatus === 'connected';
 
   const offlineLine =
     connStatus === 'scanning'
@@ -259,10 +259,10 @@ export default function DashboardScreen() {
           ) : null}
         </View>
 
-        <SectionLabel>NAVIGATE TO</SectionLabel>
+        <SectionLabel>{navMode === 'google-maps' ? 'MAPS SHORTCUT' : 'NAVIGATE TO'}</SectionLabel>
         <Pressable
           accessibilityHint={
-            navMode === 'google-maps' ? 'Opens Google Maps' : 'Opens destination search'
+            navMode === 'google-maps' ? 'Opens Google Maps without starting a RideX ride' : 'Opens destination search'
           }
           accessibilityRole="button"
           onPress={handleSearchPress}
@@ -278,7 +278,7 @@ export default function DashboardScreen() {
             size={20}
           />
           <Text style={styles.searchHint}>
-            {navMode === 'google-maps' ? 'Open Google Maps' : 'Navigate to…'}
+            {navMode === 'google-maps' ? 'Open Google Maps only' : 'Navigate to…'}
           </Text>
 <Icon color={colors.onSurfaceVariant} name="solar:alt-arrow-right-linear" size={18} />
         </Pressable>
